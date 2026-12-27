@@ -103,16 +103,22 @@ abstract class Machine:
       sm-owner_ = self
     result := null
     try:
-      try:
-        result = block.call
-      finally: | is-exception _ |
-        if is-exception: sm-drop-next_
-        else if sm-next_: sm-enter-next_
-    finally:
-      sm-owner_ = null
-      gate := sm-gate_
-      if gate: critical-do --no-respect-deadline: gate.notify
+      result = block.call
+    finally: | is-exception _ |
+      if sm-next_:
+        try:
+          if is-exception: sm-drop-next_
+          else: sm-enter-next_
+        finally:
+          sm-release_
+      else:
+        sm-release_
     return result
+
+  sm-release_ -> none:
+    sm-owner_ = null
+    gate := sm-gate_
+    if gate: critical-do --no-respect-deadline: gate.notify
 
   sm-gate-or-create_ -> Gate_:
     gate := sm-gate_
