@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `run --background` for tasks that don't keep the program alive.
+
 ## v1.0.0
 
 First version: machines, states with `enter` and `leave`, outer states, tasks (`run`), timers (`after`),

@@ -69,7 +69,7 @@ Install it with `toit pkg install github.com/close2/toit-statemachine`.
 
 | | |
 |---|---|
-| `run:: ...` | A task. It is canceled when the state is left, and `leave` waits for its cleanup. |
+| `run:: ...` | A task. It is canceled when the state is left, and `leave` waits for its cleanup. With `--background` it doesn't keep the program alive. |
 | `after --ms=500:: ...` | A timer. It needs no task while it waits. Returns a `Timeout` with `cancel` and `restart`. |
 | `own resource` | Closes the resource after `leave`, or if the state is never entered. |
 | `release resource` | Gives up the ownership, to pass the resource to the next state: `become (Paused (release link))`. |

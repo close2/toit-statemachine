@@ -453,11 +453,13 @@ abstract class State:
     program, as in every task. The exception "STATE_CHANGED" of code that
     comes too late (see $become and $event) is not an error: it just ends
     the task.
+  If $background is true, then the task doesn't keep the program alive. By default, it is
+    a background task if the current task is one.
   */
-  run code/Lambda -> none:
+  run code/Lambda --background/bool?=null -> none:
     sm-add_:
       run := Run_ sm-resources_
-      run.task_ = task::
+      run.task_ = task --background=background::
         try:
           // The state might be left before the task starts.
           if not run.is-stopped_:
