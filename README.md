@@ -53,7 +53,8 @@ Install it with `toit pkg install github.com/close2/toit-statemachine`.
   belongs to that event, so there is no deadlock if the machine calls itself.
 - Every method that uses `current` must be an event. Otherwise `current` throws `NOT_IN_EVENT`, also if only
   one task uses the machine.
-- **`await: condition`** waits, and lets other events run in the meantime.
+- **`await: condition`** waits, and lets other events run in the meantime. With `--deadline`, it returns false if
+  the time is up.
 - If two machines call each other from inside of events, always do it in the same order. As with monitors, two
   tasks could otherwise wait for each other forever.
 
@@ -119,7 +120,12 @@ all its states are left before the state that contains it.
 - A member of your class with the same name as an internal one of this package overrides it. The internal ones
   start with `sm-`.
 - States are objects. Give a new one to `become` each time. Otherwise it throws `STATE_REUSED`.
-- An uncaught exception in `run` or `after` ends the program, as in every task.
+- If the code of `enter`, `run` or `after` throws, then the machine calls `failed exception` of the state. Override it,
+  typically in an outer state, to change to a state for failures, and return true. Otherwise the exception ends the
+  program, as in every task.
+- The machine keeps working if the memory runs out for a while: it repeats its own steps. If `enter` runs out of memory,
+  then everything that it has added is ended, and it is called again. The code of `after` is called again, too. The code
+  of `run` isn't.
 
 ## Cost
 
