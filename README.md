@@ -34,6 +34,8 @@ class Opened extends DoorState:
 
 Users of the class just call methods: `door.open`. See [`examples`](examples) for complete programs.
 
+Install it with `toit pkg install github.com/close2/toit-statemachine`.
+
 ## The mistakes it prevents
 
 | Mistake | With this package |
