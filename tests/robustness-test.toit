@@ -69,6 +69,7 @@ main:
   test-reuse
   test-stop-in-canceled-task
   test-no-yield
+  test-many-timers
   print "done"
 
 test-restart:
@@ -198,3 +199,27 @@ test-no-yield:
   (simple.event: simple.current).become Timers
   expect-not ran
   simple.stop
+
+/** Many timers of different machines, in random order. */
+test-many-timers:
+  fired := []
+  machines := []
+  random-seed := [70, 30, 90, 10, 50, 100, 20, 80, 40, 60]
+  random-seed.do: | ms/int |
+    simple := Simple
+    state := Marker ms fired
+    simple.start state
+    machines.add simple
+  // Without the first and the last one, and with a new first one.
+  machines[3].stop
+  machines[5].stop
+  earliest := Simple
+  earliest.start (Marker 1 fired)
+  sleep --ms=250
+  expect-equals [1, 20, 30, 40, 50, 60, 70, 80, 90] fired
+
+class Marker extends State:
+  ms/int
+  fired/List
+  constructor .ms .fired:
+  enter: after --ms=ms:: fired.add ms
