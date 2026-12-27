@@ -1,0 +1,4 @@
+name: statemachine
+description: State machines with a class for each state, hooks, tasks and timeouts.
+environment:
+  sdk: ^2.0.0-alpha.170
