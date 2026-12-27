@@ -133,11 +133,11 @@ Measured with [`bench/bench.toit`](bench/bench.toit) on a 64-bit host (`-O2`, be
 
 | | class | `monitor` | `Machine` |
 |---|---|---|---|
-| Memory for each object | 24 B | 64 B | 86 B |
-| ... that waits with `after` | - | - | 178 B |
-| ... that waits with `run` | - | - | 1,683 B |
-| A call that doesn't change the state | 24 ns | 0.23 µs | 0.18 µs |
-| A call that changes the state | 25 ns | 0.24 µs | 1.6 µs |
-| ... with a timer that is stopped, and started again | - | - | 5.7 µs |
+| Memory for each object | 24 B | 64 B | 120 B |
+| ... that waits with `after` | - | - | 210 B |
+| ... that waits with `run` | - | - | 1,715 B |
+| A call that doesn't change the state | 23 ns | 0.23 µs | 0.19 µs |
+| A call that changes the state | 25 ns | 0.26 µs | 2.4 µs |
+| ... with a timer that is stopped, and started again | - | - | 7.4 µs |
 
 Prefer `after` to `run` if a state only waits.
