@@ -47,7 +47,8 @@ The machine handles one event at a time. Every method that uses the current
   state must do so in $event.
 */
 abstract class Machine:
-  sm-gate_/Gate_ ::= Gate_
+  // Only created when a task has to wait for the machine.
+  sm-gate_/Gate_? := null
   sm-owner_/Task? := null
   sm-state_/State? := null
   sm-next_/State? := null
@@ -79,7 +80,7 @@ abstract class Machine:
   stop -> none:
     event:
       if sm-next_ or sm-is-changing_: throw "ALREADY_CHANGING_STATE"
-      sm-change_: sm-leave-until_ null
+      sm-change_: critical-do --no-respect-deadline: sm-leave-until_ null
 
   /**
   Calls the $block as an event.
@@ -91,21 +92,34 @@ abstract class Machine:
   */
   event [block] -> any:
     self := Task.current
-    if identical sm-owner_ self: return block.call
-    // The state of the task's `run` is being left, and the change waits for the task.
-    if identical sm-lent-to_ self: throw "STATE_CHANGED"
-    return sm-gate_.do:
+    owner := sm-owner_
+    if identical owner self: return block.call
+    if owner:
+      // The state of the task's `run` is being left, and the change waits for the task.
+      if identical sm-lent-to_ self: throw "STATE_CHANGED"
+      sm-gate-or-create_.acquire this self
+    else:
+      // The common case needs no monitor: tasks only switch when they wait.
       sm-owner_ = self
-      result := null
+    result := null
+    try:
       try:
-        try:
-          result = block.call
-        finally: | is-exception _ |
-          if is-exception: sm-drop-next_
-          else if sm-next_: sm-change_: sm-enter-next_
-      finally:
-        sm-owner_ = null
-      result
+        result = block.call
+      finally: | is-exception _ |
+        if is-exception: sm-drop-next_
+        else if sm-next_: sm-enter-next_
+    finally:
+      sm-owner_ = null
+      gate := sm-gate_
+      if gate: critical-do --no-respect-deadline: gate.notify
+    return result
+
+  sm-gate-or-create_ -> Gate_:
+    gate := sm-gate_
+    if not gate:
+      gate = Gate_
+      sm-gate_ = gate
+    return gate
 
   /**
   Waits until the $condition is true.
@@ -120,20 +134,21 @@ abstract class Machine:
     event:
       if sm-next_ or sm-is-changing_: throw "ALREADY_CHANGING_STATE"
       self := Task.current
+      gate := sm-gate-or-create_
+      sm-owner_ = null
       try:
-        sm-gate_.await:
-          // The condition may call methods of the machine.
-          sm-owner_ = self
-          result := (not state or state.is-active) ? condition.call : true
-          sm-owner_ = null
-          result
+        // The condition may call methods of the machine, and thus runs as its owner.
+        gate.wait this self: (not state or state.is-active) ? condition.call : true
       finally:
-        sm-owner_ = self
+        // The rest of the event must own the machine, also after a timeout or
+        //   a cancelation.
+        if not identical sm-owner_ self:
+          critical-do --no-respect-deadline: gate.acquire this self
       if state and not state.is-active: throw "STATE_CHANGED"
 
   sm-become_ next/State -> none:
     if sm-next_ or sm-is-changing_: throw "ALREADY_CHANGING_STATE"
-    if next.sm-machine_ or next.sm-is-done_: throw "STATE_REUSED"
+    if next.sm-machine_ or (identical next.sm-resources_ DONE_): throw "STATE_REUSED"
     sm-next_ = next
 
   /** Forgets the next state. What it owns is closed, as it is never entered. */
@@ -151,34 +166,58 @@ abstract class Machine:
       // Only set if an `enter` or `leave` failed.
       sm-drop-next_
 
+  /** Changes to the next state, and to the ones that `enter` asks for. */
   sm-enter-next_ -> none:
-    while next := sm-next_:
-      // Find the outer state that stays active.
-      outer := next.outer
-      common := outer
-      while common and not common.is-active: common = common.outer
-      // If a `leave` throws, the change is still completed.
-      try:
-        sm-leave-until_ common
-      finally:
-        sm-next_ = null
-        // A `become` in `enter` is allowed.
-        sm-is-changing_ = false
-        try:
-          sm-enter-from_ next common
-        finally:
-          sm-is-changing_ = true
-          // An `enter` of an outer state failed, or changed the state.
-          if not next.is-active: next.sm-discard_
-
-  sm-leave-until_ common/State? -> none:
-    state := sm-state_
-    if identical state common: return
+    sm-is-changing_ = true
     try:
-      state.sm-leave_
+      while true:
+        maybe-next := sm-next_
+        if not maybe-next: break
+        next/State := maybe-next
+        // Find the outer state that stays active.
+        common := next.outer
+        while common and not common.sm-machine_: common = common.outer
+        // If a `leave` throws, the change is still completed.
+        try:
+          // The cleanup must not be interrupted by timeouts or a cancelation.
+          if not identical sm-state_ common:
+            critical-do --no-respect-deadline: sm-leave-until_ common
+        finally:
+          sm-next_ = null
+          // A `become` in `enter` is allowed.
+          sm-is-changing_ = false
+          try:
+            sm-enter-from_ next common
+          finally:
+            sm-is-changing_ = true
+            // An `enter` of an outer state failed, or changed the state.
+            if not next.sm-machine_: next.sm-discard_
     finally:
+      sm-is-changing_ = false
+      // Only set if an `enter` or `leave` failed.
+      if sm-next_: sm-drop-next_
+
+  /** Leaves states until the state $common is the current one. Must be in a critical section. */
+  sm-leave-until_ common/State? -> none:
+    current := sm-state_
+    if identical current common: return
+    state/State := current
+    resources := state.sm-resources_
+    try:
+      for resource := resources; resource; resource = resource.sm-next_:
+        resource.stop this
+      state.leave
+    finally:
+      state.sm-resources_ = DONE_
+      state.sm-machine_ = null
       sm-state_ = state.outer
-      sm-leave-until_ common
+      if resources:
+        try:
+          State.sm-close-all_ resources
+        finally:
+          sm-leave-until_ common
+      else:
+        sm-leave-until_ common
 
   /** Enters the outer states of the $state that aren't active, then the state. */
   sm-enter-from_ state/State common/State? -> none:
@@ -187,7 +226,8 @@ abstract class Machine:
     // An `enter` of an outer state changed the state.
     if sm-next_: return
     sm-state_ = state
-    state.sm-enter_ this
+    state.sm-machine_ = this
+    state.enter
 
 /**
 A state of a $Machine.
@@ -242,6 +282,15 @@ abstract class State:
     throws, or if the rest of the event throws.
   */
   become next/State -> none:
+    machine := sm-machine_
+    // The common case: called in an event, in the state that is active.
+    if machine:
+      active/Machine := machine
+      if identical active.sm-owner_ Task.current and not active.sm-next_
+          and not active.sm-is-changing_ and not next.sm-machine_
+          and not identical next.sm-resources_ DONE_:
+        active.sm-next_ = next
+        return
     is-accepted := false
     try:
       event:
@@ -316,43 +365,43 @@ abstract class State:
   await [condition] -> none:
     machine.sm-await_ this condition
 
-  sm-enter_ machine/Machine -> none:
-    sm-machine_ = machine
-    enter
-
-  sm-leave_ -> none:
-    resources := sm-resources_
-    machine := sm-machine_
-    try:
-      critical-do --no-respect-deadline:
-        for resource := resources; resource; resource = resource.sm-next_:
-          resource.stop machine
-        leave
-    finally:
-      sm-resources_ = DONE_
-      sm-machine_ = null
-      sm-close-all_ resources
-
   /** Closes what the state owns, if it is clear that the state is never entered. */
   sm-discard_ -> none:
     if is-active or sm-is-done_: return
     resources := sm-resources_
     sm-resources_ = DONE_
     try:
-      sm-close-all_ resources
+      if resources: critical-do --no-respect-deadline: sm-close-all_ resources
     finally:
       // An outer state that isn't active was created for this state.
       if outer: outer.sm-discard_
 
+  /** Must be in a critical section. */
   static sm-close-all_ resource/Resource_? -> none:
     if not resource: return
     try:
-      critical-do --no-respect-deadline: resource.close
+      resource.close
     finally:
       sm-close-all_ resource.sm-next_
 
+/** Where tasks wait for a machine that is busy. */
 monitor Gate_:
-  do [block]: return block.call
+  acquire machine/Machine task/Task -> none:
+    await: machine.sm-owner_ == null
+    machine.sm-owner_ = task
+
+  /** Lets the tasks that wait look at the machine again. */
+  notify -> none:
+
+  wait machine/Machine task/Task [condition] -> none:
+    await:
+      if machine.sm-owner_:
+        false
+      else:
+        machine.sm-owner_ = task
+        result := condition.call
+        if not result: machine.sm-owner_ = null
+        result
 
 DONE_/Resource_ ::= Resource_ null
 
@@ -414,43 +463,53 @@ timers_/Timers_ ::= Timers_
 /**
 The timers of all machines.
 
-A heap, with one task that only exists while there are timers.
+A heap, with one task that only exists while there are timers. The heap needs
+  no lock, as tasks only switch when they wait. The task is only woken if the
+  first timer changed.
 */
-monitor Timers_:
+class Timers_:
   heap_/List := []
   task_/Task? := null
+  signal_/Signal_ ::= Signal_
+  is-changed_/bool := false
 
   add timer/Timer_ -> none:
     timer.index_ = heap_.size
     heap_.add timer
     move-up_ timer.index_
-    if not task_: task_ = task --name="State timers":: run_
+    if timer.index_ == 0: wake_
+    if not task_: task_ = task --name="State timers":: timers_.run_
 
   remove timer/Timer_ -> none:
-    remove_ timer
-
-  remove_ timer/Timer_ -> none:
     index := timer.index_
     if index < 0: return
     timer.index_ = -1
     last/Timer_ := heap_.remove-last
-    if index == heap_.size: return
-    heap_[index] = last
-    last.index_ = index
-    move-up_ index
-    move-down_ last.index_
+    if index != heap_.size:
+      heap_[index] = last
+      last.index_ = index
+      move-up_ index
+      move-down_ last.index_
+    if index == 0: wake_
 
-  /** Waits for the next timer that is due. Returns null if there are no timers. */
-  take -> Timer_?:
+  wake_ -> none:
+    if is-changed_: return
+    is-changed_ = true
+    critical-do --no-respect-deadline: signal_.notify
+
+  run_ -> none:
     while true:
+      is-changed_ = false
       if heap_.is-empty:
         task_ = null
-        return null
+        return
       first/Timer_ := heap_[0]
       if first.deadline_ <= Time.monotonic-us:
-        remove_ first
-        return first
-      try-await --deadline=first.deadline_: heap_.is-empty or not identical heap_[0] first
+        remove first
+        // In its own task, so that slow code doesn't delay the other timers.
+        task --name="State timer":: first.fire
+      else:
+        signal_.wait --deadline=first.deadline_: is-changed_
 
   move-up_ index/int -> none:
     timer/Timer_ := heap_[index]
@@ -483,7 +542,7 @@ monitor Timers_:
     heap_[index] = timer
     timer.index_ = index
 
-run_ -> none:
-  while timer := timers_.take:
-    // In its own task, so that slow code doesn't delay the other timers.
-    task --name="State timer":: timer.fire
+monitor Signal_:
+  notify -> none:
+  wait --deadline/int [condition] -> none:
+    try-await --deadline=deadline condition
