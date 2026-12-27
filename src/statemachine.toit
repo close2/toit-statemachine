@@ -54,6 +54,8 @@ abstract class Machine:
   sm-next_/State? := null
   sm-is-changing_/bool := false
   sm-lent-to_/Task? := null
+  // The regions whose states change at the end of the event.
+  sm-pending_/Region_? := null
 
   /**
   The current state, or null if the machine isn't started or is stopped.
@@ -105,10 +107,12 @@ abstract class Machine:
     try:
       result = block.call
     finally: | is-exception _ |
-      if sm-next_:
+      if sm-next_ or sm-pending_:
         try:
-          if is-exception: sm-drop-next_
-          else: sm-enter-next_
+          // Timeouts and cancelations must not leave the machine in the middle of a change.
+          critical-do --no-respect-deadline:
+            if is-exception: sm-drop-changes_
+            else: sm-finish-changes_
         finally:
           sm-release_
       else:
@@ -119,6 +123,38 @@ abstract class Machine:
     sm-owner_ = null
     gate := sm-gate_
     if gate: critical-do --no-respect-deadline: gate.notify
+
+  /** The machine that a region belongs to, or this machine if it isn't a region. */
+  sm-root_ -> Machine: return this
+
+  /** Does what $State.become asked for, also in the regions. */
+  sm-finish-changes_ -> none:
+    try:
+      if sm-next_: sm-enter-next_
+    finally:
+      if sm-pending_:
+        region/Region_ := sm-pending_
+        sm-pending_ = region.sm-pending-link_
+        region.sm-is-pending_ = false
+        try:
+          // The region is stopped if the machine has left its state.
+          if region.sm-next_: region.sm-enter-next_
+        finally:
+          sm-finish-changes_
+
+  /** The event failed: all states stay as they are. */
+  sm-drop-changes_ -> none:
+    try:
+      if sm-next_: sm-drop-next_
+    finally:
+      if sm-pending_:
+        region/Region_ := sm-pending_
+        sm-pending_ = region.sm-pending-link_
+        region.sm-is-pending_ = false
+        try:
+          if region.sm-next_: region.sm-drop-next_
+        finally:
+          sm-drop-changes_
 
   sm-gate-or-create_ -> Gate_:
     gate := sm-gate_
@@ -138,7 +174,7 @@ abstract class Machine:
 
   sm-await_ state/State? [condition] -> none:
     event:
-      if sm-next_ or sm-is-changing_: throw "ALREADY_CHANGING_STATE"
+      if sm-next_ or sm-pending_ or sm-is-changing_: throw "ALREADY_CHANGING_STATE"
       self := Task.current
       gate := sm-gate-or-create_
       sm-owner_ = null
@@ -153,9 +189,21 @@ abstract class Machine:
       if state and not state.is-active: throw "STATE_CHANGED"
 
   sm-become_ next/State -> none:
-    if sm-next_ or sm-is-changing_: throw "ALREADY_CHANGING_STATE"
-    if next.sm-machine_ or (identical next.sm-resources_ DONE_): throw "STATE_REUSED"
+    sm-check-next_ next
     sm-next_ = next
+
+  sm-check-next_ next/State -> none:
+    if sm-next_ or sm-is-changing_: throw "ALREADY_CHANGING_STATE"
+    if next.sm-machine_:
+      // The machine can go back to an outer state, which leaves the inner states.
+      if not identical next.sm-machine_ this or identical next sm-state_: throw "STATE_REUSED"
+    else:
+      if next.sm-is-done_: throw "STATE_REUSED"
+      for outer := next.outer; outer; outer = outer.outer:
+        if outer.sm-machine_:
+          if not identical outer.sm-machine_ this: throw "OUTER_STATE_OF_OTHER_MACHINE"
+          break
+        if outer.sm-is-done_: throw "STATE_REUSED"
 
   /** Forgets the next state. What it owns is closed, as it is never entered. */
   sm-drop-next_ -> none:
@@ -172,7 +220,11 @@ abstract class Machine:
       // Only set if an `enter` or `leave` failed.
       sm-drop-next_
 
-  /** Changes to the next state, and to the ones that `enter` asks for. */
+  /**
+  Changes to the next state, and to the ones that `enter` asks for.
+
+  Must be in a critical section.
+  */
   sm-enter-next_ -> none:
     sm-is-changing_ = true
     try:
@@ -180,20 +232,18 @@ abstract class Machine:
         maybe-next := sm-next_
         if not maybe-next: break
         next/State := maybe-next
-        // Find the outer state that stays active.
-        common := next.outer
+        // Find the state that stays active.
+        common/State? := next
         while common and not common.sm-machine_: common = common.outer
         // If a `leave` throws, the change is still completed.
         try:
-          // The cleanup must not be interrupted by timeouts or a cancelation.
-          if not identical sm-state_ common:
-            critical-do --no-respect-deadline: sm-leave-until_ common
+          sm-leave-until_ common
         finally:
           sm-next_ = null
           // A `become` in `enter` is allowed.
           sm-is-changing_ = false
           try:
-            sm-enter-from_ next common
+            if not identical next common: sm-enter-from_ next common
           finally:
             sm-is-changing_ = true
             // An `enter` of an outer state failed, or changed the state.
@@ -210,20 +260,28 @@ abstract class Machine:
     state/State := current
     resources := state.sm-resources_
     try:
-      for resource := resources; resource; resource = resource.sm-next_:
-        resource.stop this
-      state.leave
-    finally:
-      state.sm-resources_ = DONE_
-      state.sm-machine_ = null
-      sm-state_ = state.outer
       if resources:
         try:
-          State.sm-close-all_ resources
+          State.sm-stop-all_ resources sm-root_
         finally:
+          // The cleanup of a task might have changed the list.
+          resources = state.sm-resources_
+      // From now on, nothing can be added.
+      state.sm-resources_ = DONE_
+    finally:
+      try:
+        state.leave
+      finally:
+        state.sm-resources_ = DONE_
+        state.sm-machine_ = null
+        sm-state_ = state.outer
+        if resources:
+          try:
+            State.sm-close-all_ resources
+          finally:
+            sm-leave-until_ common
+        else:
           sm-leave-until_ common
-      else:
-        sm-leave-until_ common
 
   /** Enters the outer states of the $state that aren't active, then the state. */
   sm-enter-from_ state/State common/State? -> none:
@@ -238,17 +296,29 @@ abstract class Machine:
 /**
 A state of a $Machine.
 
-A state can be inside of an $outer state. A change between states that have
-  the same outer state object neither leaves the outer state nor touches
-  its fields.
+An object is used for one stay in the state: every $become needs a new one.
 */
 abstract class State:
-  /** The state that contains this state, if any. */
-  outer/State?
   sm-machine_/Machine? := null
   sm-resources_/Resource_? := null
 
-  constructor --.outer=null:
+  /**
+  The state that contains this state, if any.
+
+  A change between states that have the same outer state object neither leaves
+    the outer state nor touches its fields.
+
+  Inner states override this method, typically with a field:
+
+  ```
+  class Idle extends State:
+    outer/Online
+    constructor .outer:
+  ```
+
+  The outer state must not change while the machine is in this state.
+  */
+  outer -> State?: return null
 
   /**
   The machine of this state.
@@ -257,7 +327,7 @@ abstract class State:
   */
   machine -> Machine:
     if not sm-machine_: throw "STATE_CHANGED"
-    return sm-machine_
+    return sm-machine_.sm-root_
 
   /** Whether the machine is in this state. */
   is-active -> bool: return sm-machine_ != null
@@ -265,7 +335,13 @@ abstract class State:
   /** Whether the state was left, or was dropped without being entered. */
   sm-is-done_ -> bool: return identical sm-resources_ DONE_
 
-  /** Called when the state is entered. Outer states are entered first. */
+  /**
+  Called when the state is entered. Outer states are entered first.
+
+  Isn't interrupted by timeouts or cancelation, as the machine is in this
+    state afterwards. All other events wait: use $run for work that takes time.
+  If this method throws, the machine still is in this state.
+  */
   enter -> none:
 
   /**
@@ -286,6 +362,9 @@ abstract class State:
   From this call on, the $next state is either entered, and left later, or
     what it owns (see $own) is closed. That is also the case if this method
     throws, or if the rest of the event throws.
+
+  If $next is an outer state of this state, then only the inner states are
+    left. The outer state stays active, and isn't entered again.
   */
   become next/State -> none:
     machine := sm-machine_
@@ -334,6 +413,20 @@ abstract class State:
     return resource
 
   /**
+  Gives up the ownership of the $resource, so that it isn't closed with this state.
+
+  Used to pass it on: `become (Paused (release link))`. The constructor of the
+    next state should $own it.
+  Returns the $resource.
+  */
+  release resource/any -> any:
+    for current := sm-resources_; current; current = current.sm-next_:
+      if current is Owned_ and identical (current as Owned_).resource_ resource:
+        sm-unlink_ current
+        return resource
+    throw "NOT_OWNER"
+
+  /**
   Runs the $code in a task that is canceled when this state is left.
 
   Typically called in $enter. An uncaught exception in the $code ends the
@@ -342,33 +435,64 @@ abstract class State:
     the task.
   */
   run code/Lambda -> none:
-    machine  // Must be active.
-    run := Run_ sm-resources_
-    sm-resources_ = run
-    run.task_ = task::
-      try:
-        // The state might be left before the task starts.
-        if not run.is-stopped_:
-          catch --unwind=(: not (it == "STATE_CHANGED" and run.is-stopped_)):
-            code.call
-      finally:
-        sm-unlink_ run
-        critical-do --no-respect-deadline: run.done_.set null
+    sm-add_:
+      run := Run_ sm-resources_
+      run.task_ = task::
+        try:
+          // The state might be left before the task starts.
+          if not run.is-stopped_:
+            catch --unwind=(: not (it == "STATE_CHANGED" and run.is-stopped_)):
+              code.call
+        finally:
+          sm-unlink_ run
+          critical-do --no-respect-deadline: run.done_.set null
+      run
 
   /**
   Calls the $code as an event after the given time, unless this state was left
     before.
 
   Typically called in $enter. Doesn't need a task while it waits.
-  The result can be used to cancel the timer earlier.
+  The result can be used to stop or to restart the timer.
   */
   after --h/int=0 --m/int=0 --s/int=0 --ms/int=0 --us/int=0 code/Lambda -> Timeout:
-    machine  // Must be active.
-    us += ((h * 60 + m) * 60 + s) * 1_000_000 + ms * 1_000
-    timer := Timer_ this code (Time.monotonic-us + us) sm-resources_
-    sm-resources_ = timer
-    timers_.add timer
+    timer := Timer_ this code
+    timer.restart --h=h --m=m --s=s --ms=ms --us=us
     return timer
+
+  /**
+  Starts a second state machine inside of this state.
+
+  The states of the region and the inner states of this state are independent
+    of each other. For example, a connection can be idle or busy, and at the
+    same time have data that must be acknowledged or not.
+
+  The region shares the events with the machine: only one event at a time. Its
+    states are normal states. Their $machine is the machine of this state, and
+    their $become changes the state of the region.
+  All states of the region are left before this state is left.
+
+  Typically called in $enter. Enters the $initial state immediately.
+  */
+  region initial/State -> Region:
+    return event:
+      region/Region_? := null
+      sm-add_:
+        region = Region_ machine sm-resources_
+        region.resource_
+      region.sm-become-now_ initial
+      region
+
+  /**
+  Adds the resource that the $block returns, and returns it.
+
+  Throws "STATE_CHANGED" if this state was or is being left.
+  */
+  sm-add_ [block] -> Resource_:
+    return event:
+      if sm-is-done_: throw "STATE_CHANGED"
+      sm-resources_ = block.call
+      sm-resources_
 
   /**
   Waits until the $condition is true. The machine handles other events in
@@ -379,7 +503,6 @@ abstract class State:
   await [condition] -> none:
     machine.sm-await_ this condition
 
-  /** Closes what the state owns, if it is clear that the state is never entered. */
   /** Forgets a timer or a task that is done, so that a state that lives long doesn't collect them. */
   sm-unlink_ resource/Resource_ -> none:
     current := sm-resources_
@@ -394,6 +517,7 @@ abstract class State:
         return
       current = next
 
+  /** Closes what the state owns, if it is clear that the state is never entered. */
   sm-discard_ -> none:
     if is-active or sm-is-done_: return
     resources := sm-resources_
@@ -402,7 +526,17 @@ abstract class State:
       if resources: critical-do --no-respect-deadline: sm-close-all_ resources
     finally:
       // An outer state that isn't active was created for this state.
-      if outer: outer.sm-discard_
+      outer-state := outer
+      if outer-state: outer-state.sm-discard_
+
+  static sm-stop-all_ resource/Resource_? machine/Machine -> none:
+    if not resource: return
+    // Stopping can unlink the resource.
+    next := resource.sm-next_
+    try:
+      resource.stop machine
+    finally:
+      sm-stop-all_ next machine
 
   /** Must be in a critical section. */
   static sm-close-all_ resource/Resource_? -> none:
@@ -466,42 +600,114 @@ class Run_ extends Resource_:
     finally:
       machine.sm-lent-to_ = null
 
+/** A second state machine inside of a state, as returned by $State.region. */
+interface Region:
+  /**
+  The current state of the region, or null if the state with the region was left.
+
+  Must be used in $Machine.event, like $Machine.current.
+  */
+  current -> State?
+
+class Region_ extends Machine implements Region:
+  root_/Machine
+  resource_/RegionResource_? := null
+  sm-is-pending_/bool := false
+  sm-pending-link_/Region_? := null
+
+  constructor .root_ next/Resource_?:
+    resource_ = RegionResource_ this next
+
+  sm-root_ -> Machine: return root_
+
+  current -> State?:
+    if not identical root_.sm-owner_ Task.current: throw "NOT_IN_EVENT"
+    return sm-state_
+
+  sm-become_ next/State -> none:
+    super next
+    if sm-is-pending_: return
+    sm-is-pending_ = true
+    sm-pending-link_ = root_.sm-pending_
+    root_.sm-pending_ = this
+
+  /** Enters the first state. Not at the end of the event, but immediately. */
+  sm-become-now_ next/State -> none:
+    sm-check-next_ next
+    sm-next_ = next
+    critical-do --no-respect-deadline: sm-enter-next_
+
+  sm-stop_ -> none:
+    try:
+      sm-drop-next_
+    finally:
+      sm-change_: sm-leave-until_ null
+
+class RegionResource_ extends Resource_:
+  region_/Region_
+  constructor .region_ next/Resource_?: super next
+  stop machine/Machine -> none: region_.sm-stop_
+
 /** A timer of a state, as returned by $State.after. */
 interface Timeout:
+  /** Whether the timer runs, or its code waits for the current event. */
+  is-active -> bool
+
   /** Stops the timer. Does nothing if it is already done. */
   cancel -> none
 
-class Timer_ extends Resource_ implements Timeout:
-  sm-state_/State? := ?
-  code_/Lambda
-  deadline_/int
-  index_/int := -1
+  /**
+  Starts the timer again with the given time, also if it is already done.
 
-  constructor .sm-state_ .code_ .deadline_ next/Resource_?: super next
+  Throws "STATE_CHANGED" if the state was left.
+  */
+  restart --h/int=0 --m/int=0 --s/int=0 --ms/int=0 --us/int=0 -> none
+
+class Timer_ extends Resource_ implements Timeout:
+  sm-state_/State
+  code_/Lambda
+  deadline_/int := 0
+  /** The position in the heap, or -1. */
+  index_/int := -1
+  is-active/bool := false
+
+  constructor .sm-state_ .code_: super null
+
+  restart --h/int=0 --m/int=0 --s/int=0 --ms/int=0 --us/int=0 -> none:
+    us += ((h * 60 + m) * 60 + s) * 1_000_000 + ms * 1_000
+    sm-state_.event:
+      if is-active:
+        timers_.remove this
+      else:
+        sm-state_.sm-add_:
+          sm-next_ = sm-state_.sm-resources_
+          this
+        is-active = true
+      deadline_ = Time.monotonic-us + us
+      timers_.add this
 
   stop machine/Machine -> none:
-    sm-state_ = null
+    is-active = false
     timers_.remove this
 
   cancel -> none:
-    state := sm-state_
-    if not state: return
-    sm-state_ = null
+    if not is-active: return
+    is-active = false
     timers_.remove this
-    state.sm-unlink_ this
+    // A state that lives long must not collect timers.
+    sm-state_.sm-unlink_ this
 
+  /** Called in its own task, after the timer was removed from the heap. */
   fire -> none:
-    state := sm-state_
-    if not state: return
-    machine := state.sm-machine_
-    if not machine: return
+    if not is-active: return
     // The code might wait, and the state might be left in the meantime.
-    catch --unwind=(: not (it == "STATE_CHANGED" and not state.is-active)):
-      machine.event:
-        if identical sm-state_ state and state.is-active:
-          // The timer is done, and a state that lives long must not collect them.
-          sm-state_ = null
-          state.sm-unlink_ this
+    catch --unwind=(: not (it == "STATE_CHANGED" and not sm-state_.is-active)):
+      sm-state_.machine.event:
+        // While waiting for the machine, the timer might have been stopped, or
+        //   restarted. In the latter case it is in the heap again.
+        if is-active and index_ < 0:
+          is-active = false
+          sm-state_.sm-unlink_ this
           code_.call
 
 timers_/Timers_ ::= Timers_

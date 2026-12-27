@@ -18,7 +18,6 @@ class Modem extends Machine:
   state_ -> ModemState: return current as ModemState
 
 abstract class ModemState extends State:
-  constructor --outer/State?=null: super --outer=outer
   modem -> Modem: return machine as Modem
   abstract name -> string
   connect -> none: throw "NOT_ALLOWED"
@@ -63,23 +62,23 @@ class Online extends State:
   leave: log.add "leave online"
 
 abstract class InOnline extends ModemState:
-  online/Online
-  constructor .online: super --outer=online
+  outer/Online
+  constructor .outer:
 
 class Idle extends InOnline:
-  constructor online/Online: super online
-  name: return "idle on $online.link"
+  constructor outer/Online: super outer
+  name: return "idle on $outer.link"
   enter: log.add "enter idle"
   leave: log.add "leave idle"
-  on-data data: become (Busy online data)
+  on-data data: become (Busy outer data)
 
 class Busy extends InOnline:
   data/string
-  constructor online/Online .data: super online
+  constructor outer/Online .data: super outer
   name: return "busy with $data"
   enter:
     log.add "enter busy"
-    after --ms=30:: become (Idle online)
+    after --ms=30:: become (Idle outer)
     after --ms=10:: log.add "tick"
   leave:
     log.add "leave busy"
