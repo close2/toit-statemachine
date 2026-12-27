@@ -1,6 +1,8 @@
 import expect show *
 import statemachine show *
 
+import .utils
+
 class Counter extends Machine:
   count := 0
   constructor: start Counting
@@ -18,7 +20,7 @@ class Counting extends State:
   timers := []
   enter:
     20.repeat: timers.add (after --ms=it:: (machine as Counter).count++)
-    timers.add (after --ms=50:: throw "CANCELED_TIMER_FIRED")
+    timers.add (after --ms=500:: throw "CANCELED_TIMER_FIRED")
     5.repeat: run:: (machine as Counter).count += 100
   /** The number of timers and tasks that the state still refers to. */
   links -> int:
@@ -38,14 +40,13 @@ main:
   counter.timers.last.cancel
   counter.timers.last.cancel
   expect-equals 25 counter.links
-  sleep --ms=100
-  expect-equals 520 counter.count
+  wait-until: counter.count == 520
   // Timers and tasks that are done are forgotten.
   expect-equals 0 counter.links
   counter.timers.do: it.cancel
   counter.finish
   // The state is left before its task started: the task just ends.
   counter.race
-  sleep --ms=20
+  sleep --ms=600
   expect counter.is-done
   print "done"

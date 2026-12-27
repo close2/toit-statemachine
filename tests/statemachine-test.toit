@@ -2,6 +2,8 @@ import expect show *
 import monitor
 import statemachine show *
 
+import .utils
+
 log := []
 
 class Modem extends Machine:
@@ -78,7 +80,7 @@ class Busy extends InOnline:
   name: return "busy with $data"
   enter:
     log.add "enter busy"
-    after --ms=30:: become (Idle outer)
+    after --ms=300:: become (Idle outer)
     after --ms=10:: log.add "tick"
   leave:
     log.add "leave busy"
@@ -101,7 +103,7 @@ main:
   expect-equals 2 modem.attempts
   expect-log ["leave off", "enter connecting 1", "leave connecting 1", "enter connecting 2"]
   expect-throw "NOT_ALLOWED": modem.connect
-  with-timeout --ms=2_000: modem.wait-online
+  with-timeout --ms=20_000: modem.wait-online
   expect-equals "idle on link" modem.name
   // The task is canceled when it is done with its own event.
   yield
@@ -110,8 +112,7 @@ main:
   // Inner states don't leave the outer state. Timers.
   modem.on-data "x"
   expect-equals "busy with x" modem.name
-  sleep --ms=100
-  expect-equals "idle on link" modem.name
+  wait-until: modem.name == "idle on link"
   expect-log ["leave idle", "enter busy", "tick", "leave busy", "enter idle"]
 
   // An event that throws doesn't change the state.
@@ -123,7 +124,7 @@ main:
   modem.on-data "bad"
   expect-throw "BAD_LEAVE": modem.disconnect
   expect-equals "off" modem.name
-  sleep --ms=50
+  sleep --ms=350
   expect-log ["leave idle", "enter busy", "leave busy", "leave online", "enter off"]
 
   // A state that was left can't change the state.

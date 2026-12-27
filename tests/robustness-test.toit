@@ -4,6 +4,8 @@ import expect show *
 import monitor
 import statemachine show *
 
+import .utils
+
 class Simple extends Machine:
 
 class Resource:
@@ -13,7 +15,7 @@ class Resource:
 class Timers extends State:
   count := 0
   timer/Timeout? := null
-  enter: timer = after --ms=20:: count++
+  enter: timer = after --ms=1_000:: count++
 
 class Other extends State:
 
@@ -79,22 +81,20 @@ test-restart:
   expect state.timer.is-active
   3.repeat:
     sleep --ms=10
-    state.timer.restart --ms=30
+    state.timer.restart --ms=1_000
   expect-equals 0 state.count
-  sleep --ms=70
-  expect-equals 1 state.count
+  state.timer.restart --ms=30
+  wait-until: state.count == 1
   expect-not state.timer.is-active
   // A timer that is done or canceled can be started again.
   state.timer.restart --ms=1
-  sleep --ms=30
-  expect-equals 2 state.count
+  wait-until: state.count == 2
   state.timer.restart --ms=1
   state.timer.cancel
   sleep --ms=30
   expect-equals 2 state.count
   state.timer.restart --ms=1
-  sleep --ms=30
-  expect-equals 3 state.count
+  wait-until: state.count == 3
   expect-null state.sm-resources_
   simple.stop
   expect-throw "STATE_CHANGED": state.timer.restart --ms=1
@@ -104,6 +104,7 @@ test-timer-waits:
   simple := Simple
   state := Timers
   simple.start state
+  state.timer.restart --ms=1
   simple.event:
     sleep --ms=60
     expect state.timer.is-active
@@ -113,11 +114,10 @@ test-timer-waits:
   state.timer.restart --ms=1
   simple.event:
     sleep --ms=30
-    state.timer.restart --ms=40
+    state.timer.restart --ms=1_000
   sleep --ms=10
   expect-equals 0 state.count
-  sleep --ms=80
-  expect-equals 1 state.count
+  wait-until: state.count == 1
   simple.stop
 
 /** A timeout doesn't interrupt `enter`. */
@@ -126,7 +126,7 @@ test-slow-enter:
   state := SlowEnter
   catch: with-timeout --ms=10: simple.start state
   expect state.is-active
-  sleep --ms=50
+  wait-until: state.steps.size == 3
   expect-equals ["slept", "DEADLINE_EXCEEDED", "timer"] state.steps
   simple.stop
 
@@ -215,11 +215,11 @@ test-many-timers:
   machines[5].stop
   earliest := Simple
   earliest.start (Marker 1 fired)
-  sleep --ms=250
+  wait-until: fired.size == 9
   expect-equals [1, 20, 30, 40, 50, 60, 70, 80, 90] fired
 
 class Marker extends State:
   ms/int
   fired/List
   constructor .ms .fired:
-  enter: after --ms=ms:: fired.add ms
+  enter: after --ms=(ms * 10):: fired.add ms

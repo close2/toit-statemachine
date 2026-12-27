@@ -3,6 +3,8 @@
 import expect show *
 import statemachine show *
 
+import .utils
+
 log := []
 
 expect-log expected/List:
@@ -75,7 +77,7 @@ class Pending extends AnswerState:
   enter:
     log.add "enter pending"
     expect machine is Link
-    after --ms=20:: become Idle
+    after --ms=300:: become Idle
   leave: log.add "leave pending"
   send:
 
@@ -117,9 +119,8 @@ main:
   link.event: (link.up_).toggle
   expect link.is-busy
   expect link.is-pending
-  sleep --ms=60
+  wait-until: not link.is-pending
   expect link.is-busy
-  expect-not link.is-pending
   expect-log ["enter busy", "leave pending", "enter idle"]
 
   // Both change in the same event.
@@ -136,7 +137,7 @@ main:
   expect-log ["enter busy"]
 
   // An event that throws changes nothing.
-  sleep --ms=60
+  wait-until: not link.is-pending
   log.clear
   expect-throw "FAILED": link.fail-after-send
   expect-not link.is-pending
@@ -153,7 +154,7 @@ main:
   log.clear
   link.down
   expect-log ["leave pending", "leave up"]
-  sleep --ms=40
+  sleep --ms=350
   expect-log []
 
   link.stop

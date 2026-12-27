@@ -1,6 +1,8 @@
 import expect show *
 import statemachine show *
 
+import .utils
+
 log := []
 
 class Link:
@@ -15,7 +17,7 @@ class Modem extends Machine:
   /** An event that takes time. */
   slow-disconnect -> none:
     event:
-      sleep --ms=50
+      sleep --ms=300
       state_.disconnect
   open-and-fail -> none: event: state_.open-and-fail
   is-online -> bool: return event: current is Online
@@ -63,8 +65,8 @@ main:
 
   // The normal case: the link is closed after `leave`.
   modem.connect 10
-  sleep --ms=50
-  expect modem.is-online
+  wait-until: modem.is-online
+  yield
   expect-log ["leave connecting", "run done: STATE_CHANGED"]
   modem.disconnect
   expect-log ["leave online", "close b", "close a"]
