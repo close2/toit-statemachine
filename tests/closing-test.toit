@@ -85,7 +85,8 @@ main:
   connecting := modem.event: modem.current
   modem.disconnect
   expect-throw "STATE_CHANGED": connecting.own (Link "late")
-  expect-log ["run done: STATE_CHANGED", "leave connecting", "close late"]
+  // The task had not started yet, so its code never runs.
+  expect-log ["leave connecting", "close late"]
 
   // A failing `enter`: the machine is in the state, and leaves it normally.
   expect-throw "BAD_ENTER": modem.event: modem.state_.become (Online (Link "bad"))

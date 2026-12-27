@@ -134,8 +134,9 @@ main:
   expect-throw "STATE_CHANGED": connecting.become Off
   expect-not connecting.is-active
   yield
+  // The task of the state had not started yet, so its code never runs.
   expect-log ["leave off", "enter connecting 1", "leave connecting 1", "enter connecting 2",
-      "run done", "leave connecting 2", "enter off"]
+      "leave connecting 2", "enter off"]
 
   // Events of several tasks don't overlap.
   modem.connect
