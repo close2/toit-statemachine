@@ -331,7 +331,9 @@ abstract class State:
   Runs the $code in a task that is canceled when this state is left.
 
   Typically called in $enter. An uncaught exception in the $code ends the
-    program, as in every task.
+    program, as in every task. The exception "STATE_CHANGED" of code that
+    comes too late (see $become and $event) is not an error: it just ends
+    the task.
   */
   run code/Lambda -> none:
     machine  // Must be active.
@@ -339,8 +341,12 @@ abstract class State:
     sm-resources_ = run
     run.task_ = task::
       try:
-        code.call
+        // The state might be left before the task starts.
+        if not run.is-stopped_:
+          catch --unwind=(: not (it == "STATE_CHANGED" and run.is-stopped_)):
+            code.call
       finally:
+        sm-unlink_ run
         critical-do --no-respect-deadline: run.done_.set null
 
   /**
@@ -348,13 +354,15 @@ abstract class State:
     before.
 
   Typically called in $enter. Doesn't need a task while it waits.
+  The result can be used to cancel the timer earlier.
   */
-  after --h/int=0 --m/int=0 --s/int=0 --ms/int=0 --us/int=0 code/Lambda -> none:
+  after --h/int=0 --m/int=0 --s/int=0 --ms/int=0 --us/int=0 code/Lambda -> Timeout:
     machine  // Must be active.
     us += ((h * 60 + m) * 60 + s) * 1_000_000 + ms * 1_000
     timer := Timer_ this code (Time.monotonic-us + us) sm-resources_
     sm-resources_ = timer
     timers_.add timer
+    return timer
 
   /**
   Waits until the $condition is true. The machine handles other events in
@@ -366,6 +374,20 @@ abstract class State:
     machine.sm-await_ this condition
 
   /** Closes what the state owns, if it is clear that the state is never entered. */
+  /** Forgets a timer or a task that is done, so that a state that lives long doesn't collect them. */
+  sm-unlink_ resource/Resource_ -> none:
+    current := sm-resources_
+    if identical current DONE_: return
+    if identical current resource:
+      sm-resources_ = resource.sm-next_
+      return
+    while current:
+      next := current.sm-next_
+      if identical next resource:
+        current.sm-next_ = resource.sm-next_
+        return
+      current = next
+
   sm-discard_ -> none:
     if is-active or sm-is-done_: return
     resources := sm-resources_
@@ -407,7 +429,7 @@ DONE_/Resource_ ::= Resource_ null
 
 /** Something that ends with its state. */
 class Resource_:
-  sm-next_/Resource_?
+  sm-next_/Resource_? := ?
   constructor .sm-next_:
   /** Called before `leave`. */
   stop machine/Machine -> none:
@@ -422,9 +444,11 @@ class Owned_ extends Resource_:
 class Run_ extends Resource_:
   task_/Task? := null
   done_/monitor.Latch ::= monitor.Latch
+  is-stopped_/bool := false
   constructor next/Resource_?: super next
 
   stop machine/Machine -> none:
+    is-stopped_ = true
     task_.cancel
     // The code itself changed the state: it can't wait for its own end.
     if identical task_ Task.current: return
@@ -436,7 +460,12 @@ class Run_ extends Resource_:
     finally:
       machine.sm-lent-to_ = null
 
-class Timer_ extends Resource_:
+/** A timer of a state, as returned by $State.after. */
+interface Timeout:
+  /** Stops the timer. Does nothing if it is already done. */
+  cancel -> none
+
+class Timer_ extends Resource_ implements Timeout:
   sm-state_/State? := ?
   code_/Lambda
   deadline_/int
@@ -448,6 +477,13 @@ class Timer_ extends Resource_:
     sm-state_ = null
     timers_.remove this
 
+  cancel -> none:
+    state := sm-state_
+    if not state: return
+    sm-state_ = null
+    timers_.remove this
+    state.sm-unlink_ this
+
   fire -> none:
     state := sm-state_
     if not state: return
@@ -456,7 +492,11 @@ class Timer_ extends Resource_:
     // The code might wait, and the state might be left in the meantime.
     catch --unwind=(: not (it == "STATE_CHANGED" and not state.is-active)):
       machine.event:
-        if identical sm-state_ state and state.is-active: code_.call
+        if identical sm-state_ state and state.is-active:
+          // The timer is done, and a state that lives long must not collect them.
+          sm-state_ = null
+          state.sm-unlink_ this
+          code_.call
 
 timers_/Timers_ ::= Timers_
 
