@@ -129,13 +129,13 @@ main:
 
   // A state that was left can't change the state.
   modem.connect
-  connecting := modem.current as Connecting
+  connecting := modem.event: modem.current as Connecting
   modem.disconnect
   expect-throw "STATE_CHANGED": connecting.become Off
   expect-not connecting.is-active
   yield
   expect-log ["leave off", "enter connecting 1", "leave connecting 1", "enter connecting 2",
-      "leave connecting 2", "enter off", "run done"]
+      "run done", "leave connecting 2", "enter off"]
 
   // Events of several tasks don't overlap.
   modem.connect
@@ -150,13 +150,14 @@ main:
 
   // Await in a state.
   modem.connect
-  state := modem.current
+  state := modem.event: modem.current
   task:: sleep --ms=10; modem.disconnect
   expect-throw "STATE_CHANGED": state.await: false
   log.clear
 
   modem.stop
-  expect-null modem.current
+  expect-null (modem.event: modem.current)
+  expect-throw "NOT_IN_EVENT": modem.current
   expect-log ["leave off"]
   modem.start Off
   expect-equals "off" modem.name
