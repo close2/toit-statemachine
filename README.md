@@ -71,7 +71,7 @@ Install it with `toit pkg install github.com/close2/toit-statemachine`.
 | | |
 |---|---|
 | `run:: ...` | A task. It is canceled when the state is left, and `leave` waits for its cleanup. With `--background` it doesn't keep the program alive. |
-| `after --ms=500:: ...` | A timer. It needs no task while it waits. Returns a `Timeout` with `cancel` and `restart`. |
+| `after --ms=500:: ...` | A timer. It needs no task while it waits. Returns a `Timeout` with `cancel` and `restart`. Can also have `--background`. |
 | `own resource` | Closes the resource after `leave`, or if the state is never entered. |
 | `release resource` | Gives up the ownership, to pass the resource to the next state: `become (Paused (release link))`. |
 | `region initial` | A second state machine inside of this state, see below. |
@@ -121,11 +121,25 @@ all its states are left before the state that contains it.
   start with `sm-`.
 - States are objects. Give a new one to `become` each time. Otherwise it throws `STATE_REUSED`.
 - If the code of `enter`, `run` or `after` throws, then the machine calls `failed exception` of the state. Override it,
-  typically in an outer state, to change to a state for failures, and return true. Otherwise the exception ends the
-  program, as in every task.
+  typically in an outer state, or in the state that contains a region, to change to a state for failures, and return
+  true. Otherwise an exception of `run` or `after` ends the program, as in every task, and an exception of `enter` is
+  thrown by the event that changed the state.
+- If the code of `run` throws while its state is being left, for example because the connection is gone, then the task
+  just ends. This is also the case if the code changes the state, and `enter` of the next state throws. So override
+  `failed` of the next state if its `enter` can throw.
+- `enter`, `leave` and `failed` can't `await` anything, since they are part of a change. The same is true for the rest of
+  an event after `become`: the state only changes at the end of the event. `stop` doesn't work after `become`
+  (also the one of a region) and in `leave`, either. They throw `ALREADY_CHANGING_STATE`.
 - The machine keeps working if the memory runs out for a while: it repeats its own steps. If `enter` runs out of memory,
   then everything that it has added is ended, and it is called again. The code of `after` is called again, too. The code
-  of `run` isn't.
+  of `run` and `leave` isn't.
+- The SDK ends the program if a task starts or ends without any memory. So `run` isn't safe then. All timers with
+  `--background` share one task, and all others share another one. These tasks end with their last timer. If that
+  matters, then use `--background` for all timers, and keep a long one running, for example with
+  `after --h=1000 --background:: null` in a machine that is never stopped.
+- Without any memory, not even a call is sure to work. If `become` itself can't be called for that reason, then nobody
+  closes what the next state owns. If that matters, then call it again: if the state was already closed, then the second
+  call throws `STATE_REUSED`.
 
 ## Cost
 
@@ -133,11 +147,11 @@ Measured with [`bench/bench.toit`](bench/bench.toit) on a 64-bit host (`-O2`, be
 
 | | class | `monitor` | `Machine` |
 |---|---|---|---|
-| Memory for each object | 24 B | 64 B | 120 B |
-| ... that waits with `after` | - | - | 210 B |
-| ... that waits with `run` | - | - | 1,715 B |
-| A call that doesn't change the state | 23 ns | 0.23 µs | 0.19 µs |
-| A call that changes the state | 25 ns | 0.26 µs | 2.4 µs |
-| ... with a timer that is stopped, and started again | - | - | 7.4 µs |
+| Memory for each object | 24 B | 64 B | 152 B |
+| ... that waits with `after` | - | - | 250 B |
+| ... that waits with `run` | - | - | 1,754 B |
+| A call that doesn't change the state | 23 ns | 0.23 µs | 0.20 µs |
+| A call that changes the state | 25 ns | 0.26 µs | 2.8 µs |
+| ... with a timer that is stopped, and started again | - | - | 7.6 µs |
 
 Prefer `after` to `run` if a state only waits.

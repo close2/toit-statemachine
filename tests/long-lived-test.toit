@@ -9,11 +9,11 @@ class Counter extends Machine:
   timers -> List: return event: (current as Counting).timers
   links -> int: return event: (current as Counting).links
   finish -> none: event: current.become Done
-  race -> none:
-    event:
-      current.become Racing
-    event:
-      current.become Done
+  race -> Racing:
+    racing := Racing
+    event: current.become racing
+    event: current.become Done
+    return racing
   is-done -> bool: return event: current is Done
 
 class Counting extends State:
@@ -30,7 +30,10 @@ class Counting extends State:
 
 /** Its task wants to change the state, but is too late. */
 class Racing extends State:
-  enter: run:: become Counting
+  has-run := false
+  enter: run::
+    has-run = true
+    become Counting
 
 class Done extends State:
 
@@ -46,7 +49,8 @@ main:
   counter.timers.do: it.cancel
   counter.finish
   // The state is left before its task started: the task just ends.
-  counter.race
+  racing := counter.race
   sleep --ms=600
+  expect-not racing.has-run
   expect counter.is-done
   print "done"
