@@ -121,8 +121,10 @@ all its states are left before the state that contains it.
   start with `sm-`.
 - States are objects. Give a new one to `become` each time. Otherwise it throws `STATE_REUSED`.
 - If the code of `enter`, `run` or `after` throws, then the machine calls `failed exception` of the state. Override it,
-  typically in an outer state, to change to a state for failures, and return true. Otherwise an exception of `run` or
+  typically in an outer state, or in the state that contains a region, to change to a state for failures, and return true. Otherwise an exception of `run` or
   `after` ends the program, as in every task, and an exception of `enter` is thrown by the event that changed the state.
+- If the code of `run` throws while its state is being left, for example because the connection is gone, then the task
+  just ends.
 - `enter`, `leave` and `failed` can't `await` anything, since they are part of a change.
 - The machine keeps working if the memory runs out for a while: it repeats its own steps. If `enter` runs out of memory,
   then everything that it has added is ended, and it is called again. The code of `after` is called again, too. The code

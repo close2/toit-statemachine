@@ -35,7 +35,7 @@ class Scripted extends State:
   on-failed/Lambda?
   constructor .on-enter --.on-failed=null --.outer=null:
   enter: on-enter.call this
-  failed exception/any -> bool: return on-failed ? (on-failed.call this) : false
+  failed exception/any -> bool: return on-failed ? (on-failed.call this) : super exception
 
 main:
   test-failed-start-closes-resources
@@ -50,6 +50,11 @@ main:
   test-stop-before-failure
   test-same-state-twice
   test-failed-of-task-can-not-await
+  test-two-tasks-fail
+  test-two-tasks-go-back
+  test-timers-stay-in-order
+  test-shared-outer-of-rejected-state
+  test-failed-in-region
   print "done"
 
 test-failed-start-closes-resources:
@@ -263,3 +268,98 @@ class Awaiting extends State:
   failed exception/any -> bool:
     report_.call (catch: await: true)
     return true
+
+/** The failure of the first task leaves the state. The second one must not end the program. */
+test-two-tasks-fail:
+  failures := []
+  simple := Simple
+  outer := Scripted (:: null) --on-failed=:: | state/State |
+    failures.add state
+    state.become Other
+    true
+  simple.start
+      Scripted --outer=outer:: | state/State |
+        2.repeat: state.run:: sleep --ms=5; throw "CONNECTION_RESET"
+  sleep --ms=30
+  expect-equals 1 failures.size
+  expect (simple.state is Other)
+  simple.stop
+
+  // The state is left before the machine could be asked.
+  simple = Simple
+  simple.start (Scripted:: it.run:: sleep --ms=5; throw "TOO_LATE")
+  simple.event:
+    sleep --ms=20
+    simple.current.become Other
+  sleep --ms=5
+  expect (simple.state is Other)
+  simple.stop
+
+/** The second one is too late, which isn't an error. */
+test-two-tasks-go-back:
+  simple := Simple
+  outer := Outer
+  is-ready := false
+  inner := Scripted --outer=outer:: | state/State |
+    2.repeat: state.run::
+      while not is-ready: sleep --ms=1
+      state.become outer
+    // The change has to wait for this one.
+    state.run::
+      try:
+        sleep --ms=100_000
+      finally:
+        critical-do: sleep --ms=5
+  simple.start inner
+  is-ready = true
+  sleep --ms=20
+  expect-identical outer simple.state
+  simple.stop
+
+test-timers-stay-in-order:
+  simple := Simple
+  fired := []
+  simple.start
+      Scripted:: | state/State |
+        5.repeat: | i/int | state.after --ms=(i * 3):: fired.add i
+  // All timers have to wait.
+  simple.event: sleep --ms=40
+  sleep --ms=10
+  expect-equals [0, 1, 2, 3, 4] fired
+  simple.stop
+
+test-shared-outer-of-rejected-state:
+  simple := Simple
+  simple.start Other
+  outer := Owner
+  accepted := Inner outer
+  simple.event:
+    current := simple.current
+    current.become accepted
+    expect-throw "ALREADY_CHANGING_STATE": current.become (Inner outer)
+    expect-throw "STATE_REUSED": current.become outer
+  expect-identical accepted simple.state
+  expect-not outer.resource.is-closed
+  simple.stop
+  expect outer.resource.is-closed
+
+test-failed-in-region:
+  simple := Simple
+  // If `failed` throws, then its `become` doesn't count.
+  outer := Scripted --on-failed=(:: | state/State | state.become Other; throw "SECOND")
+      :: null
+  simple.start outer
+  region := simple.event: outer.region Other
+  expect-throw "SECOND": simple.event: region.current.become (Scripted:: throw "FIRST")
+  expect-identical outer simple.state
+  simple.stop
+
+  simple = Simple
+  simple.start
+      Scripted
+          --on-failed=(:: | state/State | state.become Other; true)
+          :: | state/State |
+            state.region (Scripted:: it.after --ms=1:: throw "BOOM")
+  sleep --ms=10
+  expect (simple.state is Other)
+  simple.stop
