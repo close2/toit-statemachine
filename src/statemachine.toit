@@ -107,7 +107,9 @@ abstract class Machine:
     try:
       result = block.call
     finally: | is-exception _ |
-      if sm-next_ or sm-pending_:
+      if not identical sm-owner_ self:
+        // The state was left while the block waited. The machine belongs to another task now.
+      else if sm-next_ or sm-pending_:
         try:
           // Timeouts and cancelations must not leave the machine in the middle of a change.
           critical-do --no-respect-deadline:
@@ -560,7 +562,9 @@ abstract class State:
 /** Where tasks wait for a machine that is busy. */
 monitor Gate_:
   acquire machine/Machine task/Task -> none:
-    await: machine.sm-owner_ == null
+    await: machine.sm-owner_ == null or identical machine.sm-lent-to_ task
+    // The state of the task's `run` is being left, and the change waits for the task.
+    if identical machine.sm-lent-to_ task: throw "STATE_CHANGED"
     machine.sm-owner_ = task
 
   /** Lets the tasks that wait look at the machine again. */
@@ -568,7 +572,9 @@ monitor Gate_:
 
   wait machine/Machine task/Task [condition] -> none:
     await:
-      if machine.sm-owner_:
+      if identical machine.sm-lent-to_ task:
+        true
+      else if machine.sm-owner_:
         false
       else:
         machine.sm-owner_ = task
@@ -606,6 +612,8 @@ class Run_ extends Resource_:
     // Wait for the cleanup of the code. If it calls the machine, it must not wait
     //   for this event.
     machine.sm-lent-to_ = task_
+    // In a critical section, the task doesn't notice the cancelation.
+    if machine.sm-gate_: machine.sm-gate_.notify
     try:
       done_.get
     finally:
