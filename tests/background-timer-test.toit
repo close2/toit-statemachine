@@ -23,10 +23,11 @@ main:
   is-background := []
   code := :: is-background.add Task_.current.background
   // Each timer has its own flag, whoever starts the first one.
-  task --background:: (Simple).start (Waiting (Duration --ms=5) code)
+  // The times are far apart, since the clock of Windows only has a resolution of about 16 ms.
+  task --background:: (Simple).start (Waiting (Duration --ms=30) code)
   yield
-  (Simple).start (Waiting (Duration --ms=10) code)
-  (Simple).start (Waiting (Duration --ms=15) --background code)
+  (Simple).start (Waiting (Duration --ms=90) code)
+  (Simple).start (Waiting (Duration --ms=150) --background code)
   wait-until: is-background.size == 3
   expect-equals [true, false, true] is-background
   (Simple).start (Waiting (Duration --h=1) --background:: throw "UNREACHABLE")
