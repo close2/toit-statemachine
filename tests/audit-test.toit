@@ -78,8 +78,7 @@ test-failure-while-dropping:
   task --background::
     simple.event: null
     is-done = true
-  sleep --ms=10
-  expect is-done
+  wait-until: is-done
   expect (simple.state is Other)
   simple.stop
 
@@ -395,6 +394,8 @@ test-two-tasks-fail:
   simple.start
       Scripted --outer=outer:: | state/State |
         2.repeat: state.run:: sleep --ms=5; throw "CONNECTION_RESET"
+  wait-until: simple.state is Other
+  // The other task fails as well.
   sleep --ms=30
   expect-equals 1 failures.size
   expect (simple.state is Other)
@@ -427,8 +428,7 @@ test-two-tasks-go-back:
         critical-do: sleep --ms=5
   simple.start inner
   is-ready = true
-  sleep --ms=20
-  expect-identical outer simple.state
+  wait-until: identical outer simple.state
   simple.stop
 
 test-timers-stay-in-order:
@@ -439,7 +439,7 @@ test-timers-stay-in-order:
         5.repeat: | i/int | state.after --ms=(i * 3):: fired.add i
   // All timers have to wait.
   simple.event: sleep --ms=40
-  sleep --ms=10
+  wait-until: fired.size == 5
   expect-equals [0, 1, 2, 3, 4] fired
   simple.stop
 
@@ -480,6 +480,5 @@ test-failed-in-region:
           --on-failed=(:: | state/State | state.become Other; true)
           :: | state/State |
             state.region (Scripted:: it.after --ms=1:: throw "BOOM")
-  sleep --ms=10
-  expect (simple.state is Other)
+  wait-until: simple.state is Other
   simple.stop
