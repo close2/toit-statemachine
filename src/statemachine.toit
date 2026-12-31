@@ -103,10 +103,11 @@ abstract class Machine:
       try:
         // If an earlier change was given up, because there wasn't enough memory, then this event
         // completes it.
-        if sm-has-changes_: event: null
+        if sm-has-changes_ or sm-pending_: event: null
       finally:
         event:
-          if sm-next_ or sm-is-changing_: throw "ALREADY_CHANGING_STATE"
+          // The `enter` of a region may stop the machine.
+          if sm-next_ or sm-is-changing_ or (sm-pending_ and not sm-is-finishing_): throw "ALREADY_CHANGING_STATE"
           sm-retry_: sm-leave-all_
 
   /**
@@ -666,7 +667,9 @@ abstract class State:
   Typically called in $enter. If the $code throws, then $failed decides what happens. By
     default that ends the program, as in every task.
   Once the state is being left, exceptions of the $code just end the task. That includes
-    "STATE_CHANGED" of code that comes too late; see $become and $event.
+    "STATE_CHANGED" of code that comes too late; see $become and $event. If the $code itself
+    changes the state, and the $enter of the next state throws, then only $failed of the next state
+    is told.
   If $background is true, then the task doesn't keep the program alive. By default, it is
     a background task if the current task is one. In $enter, that is the task that changed
     the state. So it's better to give this argument if it matters.
@@ -686,6 +689,9 @@ abstract class State:
     it is called again.
   If $background is true, then the timer doesn't keep the program alive. See $run for the default.
   The result can be used to stop or to restart the timer.
+
+  Looks for a timer that ends among the newer timers, tasks and resources of the state. So a state
+    shouldn't have thousands of them at the same time.
   */
   after --h/int=0 --m/int=0 --s/int=0 --ms/int=0 --us/int=0 --background/bool?=null code/Lambda -> Timeout:
     if background == null: background = Task_.current.background

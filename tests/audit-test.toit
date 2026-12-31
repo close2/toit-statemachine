@@ -238,7 +238,9 @@ test-stop-in-enter:
   expect-not outer.is-active
   expect-not inner.is-active
   simple.start Other
-  simple.stop
+  region := simple.event: simple.current.region Other
+  simple.event: region.current.become (Scripted:: simple.stop)
+  expect-null simple.state
 
 test-no-await-in-change:
   simple := Simple
@@ -439,6 +441,11 @@ test-failed-in-region:
       :: null
   simple.start outer
   region := simple.event: outer.region Other
+  expect-throw "ALREADY_CHANGING_STATE":
+    simple.event:
+      region.current.become Other
+      simple.stop
+  expect-identical outer simple.state
   expect-throw "SECOND": simple.event: region.current.become (Scripted:: throw "FIRST")
   expect-identical outer simple.state
   simple.stop

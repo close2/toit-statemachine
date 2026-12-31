@@ -125,10 +125,11 @@ all its states are left before the state that contains it.
   true. Otherwise an exception of `run` or `after` ends the program, as in every task, and an exception of `enter` is
   thrown by the event that changed the state.
 - If the code of `run` throws while its state is being left, for example because the connection is gone, then the task
-  just ends.
+  just ends. This is also the case if the code changes the state, and `enter` of the next state throws. So override
+  `failed` of the next state if its `enter` can throw.
 - `enter`, `leave` and `failed` can't `await` anything, since they are part of a change. The same is true for the rest of
-  an event after `become`: the state only changes at the end of the event. `stop` doesn't work after `become` and in
-  `leave`, either. They throw `ALREADY_CHANGING_STATE`.
+  an event after `become`: the state only changes at the end of the event. `stop` doesn't work after `become`
+  (also the one of a region) and in `leave`, either. They throw `ALREADY_CHANGING_STATE`.
 - The machine keeps working if the memory runs out for a while: it repeats its own steps. If `enter` runs out of memory,
   then everything that it has added is ended, and it is called again. The code of `after` is called again, too. The code
   of `run` and `leave` isn't.
