@@ -79,6 +79,25 @@ class Child extends State:
   outer/State
   constructor .outer:
 
+test-await-with-a-deadline-that-has-passed:
+  simple := Simple
+  simple.start Other
+  past := Time.monotonic-us - 1
+  expect (simple.await --deadline=past: true)
+  expect-not (simple.await --deadline=past: false)
+  // The timeout of the task isn't the deadline.
+  expect-throw DEADLINE-EXCEEDED-ERROR:
+    with-timeout --ms=10: simple.await --deadline=(Time.monotonic-us + 10_000_000): false
+  simple.stop
+
+/** An outer state doesn't keep the inner states that were left. */
+test-outer-state-forgets-inner-states:
+  simple := Simple
+  outer := Scripted:: null
+  simple.start (Child outer)
+  expect-identical outer outer.sm-claimed-for_
+  simple.stop
+
 main:
   test-failed-start-closes-resources
   test-failed-region-closes-resources
@@ -97,6 +116,8 @@ main:
   test-timers-stay-in-order
   test-shared-outer-of-rejected-state
   test-failed-in-region
+  test-await-with-a-deadline-that-has-passed
+  test-outer-state-forgets-inner-states
   test-busy-task-lets-others-in
   test-state-for-two-machines
   print "done"

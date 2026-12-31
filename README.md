@@ -127,12 +127,14 @@ all its states are left before the state that contains it.
 - If the code of `run` throws while its state is being left, for example because the connection is gone, then the task
   just ends.
 - `enter`, `leave` and `failed` can't `await` anything, since they are part of a change. The same is true for the rest of
-  an event after `become`: the state only changes at the end of the event. `stop` doesn't work there, either. They throw
-  `ALREADY_CHANGING_STATE`.
+  an event after `become`: the state only changes at the end of the event. `stop` doesn't work after `become` and in
+  `leave`, either. They throw `ALREADY_CHANGING_STATE`.
 - The machine keeps working if the memory runs out for a while: it repeats its own steps. If `enter` runs out of memory,
   then everything that it has added is ended, and it is called again. The code of `after` is called again, too. The code
   of `run` and `leave` isn't.
-- The SDK ends the program if a task starts or ends without any memory. So `run` isn't safe then.
+- The SDK ends the program if a task starts or ends without any memory. So `run` isn't safe then. All timers share one
+  task, which ends with the last timer. If that matters, then keep a long timer running, for example with
+  `after --h=1000 --background:: null` in a machine that is never stopped.
 - Without any memory, not even a call is sure to work. If `become` itself can't be called for that reason, then nobody
   closes what the next state owns. If that matters, then call it again: if the state was already closed, then the second
   call throws `STATE_REUSED`.

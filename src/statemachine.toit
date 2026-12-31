@@ -94,7 +94,7 @@ abstract class Machine:
 
   The machine can be started again.
   Throws "ALREADY_CHANGING_STATE" if it's called in an event that has already called $State.become,
-    or in $State.enter, $State.leave or $State.failed.
+    or in $State.leave.
   Waits for the current event, even if the task is canceled or has a timeout. So this method can
     be used for the cleanup of a task.
   */
@@ -346,7 +346,7 @@ abstract class Machine:
   Variant of $(await [condition]).
 
   Stops waiting at the $deadline, as returned by $Time.monotonic-us. In that case returns
-    false, instead of throwing.
+    false, instead of throwing. Checks the $condition at least once.
   */
   await --deadline/int? [condition] -> bool:
     return sm-await_ null deadline condition
@@ -443,6 +443,8 @@ abstract class Machine:
     sm-failed-state_ = null
     sm-state_ = state
     state.sm-machine_ = this
+    // An outer state must not keep the first of its inner states alive.
+    state.sm-claimed-for_ = state
     sm-mark_ = state.sm-resources_
     try:
       state.enter
@@ -852,7 +854,12 @@ monitor Gate_:
       if not deadline:
         await: check_ machine task condition
         return true
-      return try-await --deadline=deadline: check_ machine task condition
+      // The monitor doesn't look at the condition if the deadline has already passed.
+      if check_ machine task condition: return true
+      if (try-await --deadline=deadline: check_ machine task condition): return true
+      // The timeout of the task might have been earlier.
+      if Time.monotonic-us < deadline: throw DEADLINE-EXCEEDED-ERROR
+      return false
     finally:
       waiting_--
 
