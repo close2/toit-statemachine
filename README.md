@@ -53,7 +53,8 @@ Install it with `toit pkg install github.com/close2/toit-statemachine`.
   belongs to that event, so there is no deadlock if the machine calls itself.
 - Every method that uses `current` must be an event. Otherwise `current` throws `NOT_IN_EVENT`, also if only
   one task uses the machine.
-- **`await: condition`** waits, and lets other events run in the meantime.
+- **`await: condition`** waits, and lets other events run in the meantime. With `--deadline`, it returns false if
+  the time is up.
 - If two machines call each other from inside of events, always do it in the same order. As with monitors, two
   tasks could otherwise wait for each other forever.
 
@@ -69,7 +70,7 @@ Install it with `toit pkg install github.com/close2/toit-statemachine`.
 
 | | |
 |---|---|
-| `run:: ...` | A task. It is canceled when the state is left, and `leave` waits for its cleanup. |
+| `run:: ...` | A task. It is canceled when the state is left, and `leave` waits for its cleanup. With `--background` it doesn't keep the program alive. |
 | `after --ms=500:: ...` | A timer. It needs no task while it waits. Returns a `Timeout` with `cancel` and `restart`. |
 | `own resource` | Closes the resource after `leave`, or if the state is never entered. |
 | `release resource` | Gives up the ownership, to pass the resource to the next state: `become (Paused (release link))`. |
@@ -119,7 +120,12 @@ all its states are left before the state that contains it.
 - A member of your class with the same name as an internal one of this package overrides it. The internal ones
   start with `sm-`.
 - States are objects. Give a new one to `become` each time. Otherwise it throws `STATE_REUSED`.
-- An uncaught exception in `run` or `after` ends the program, as in every task.
+- If the code of `enter`, `run` or `after` throws, then the machine calls `failed exception` of the state. Override it,
+  typically in an outer state, to change to a state for failures, and return true. Otherwise the exception ends the
+  program, as in every task.
+- The machine keeps working if the memory runs out for a while: it repeats its own steps. If `enter` runs out of memory,
+  then everything that it has added is ended, and it is called again. The code of `after` is called again, too. The code
+  of `run` isn't.
 
 ## Cost
 
@@ -127,11 +133,11 @@ Measured with [`bench/bench.toit`](bench/bench.toit) on a 64-bit host (`-O2`, be
 
 | | class | `monitor` | `Machine` |
 |---|---|---|---|
-| Memory for each object | 24 B | 64 B | 86 B |
-| ... that waits with `after` | - | - | 178 B |
-| ... that waits with `run` | - | - | 1,683 B |
-| A call that doesn't change the state | 24 ns | 0.23 µs | 0.18 µs |
-| A call that changes the state | 25 ns | 0.24 µs | 1.6 µs |
-| ... with a timer that is stopped, and started again | - | - | 5.7 µs |
+| Memory for each object | 24 B | 64 B | 120 B |
+| ... that waits with `after` | - | - | 210 B |
+| ... that waits with `run` | - | - | 1,715 B |
+| A call that doesn't change the state | 23 ns | 0.23 µs | 0.19 µs |
+| A call that changes the state | 25 ns | 0.26 µs | 2.4 µs |
+| ... with a timer that is stopped, and started again | - | - | 7.4 µs |
 
 Prefer `after` to `run` if a state only waits.
