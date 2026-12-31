@@ -46,6 +46,10 @@ main:
   test-stop-in-enter
   test-no-await-in-change
   test-pending-region
+  test-become-in-enter-that-is-repeated
+  test-stop-before-failure
+  test-same-state-twice
+  test-failed-of-task-can-not-await
   print "done"
 
 test-failed-start-closes-resources:
@@ -182,3 +186,80 @@ test-pending-region:
   owners.do: expect it.resource.is-closed
   simple.event: regions.do: expect it.current is Other
   simple.stop
+
+/** An `enter` that is called again can still change the state. */
+test-become-in-enter-that-is-repeated:
+  3.repeat: | failures/int |
+    attempts := 0
+    simple := Simple
+    simple.start
+        Scripted:: | state/State |
+          state.become Other
+          if attempts++ < failures + 1: throw "OUT_OF_MEMORY"
+    expect-equals failures + 2 attempts
+    expect (simple.event: simple.current is Other)
+    simple.stop
+
+  // The same for an outer state.
+  attempts := 0
+  simple := Simple
+  outer := Scripted:: | state/State |
+    state.become Other
+    if attempts++ == 0: throw "OUT_OF_MEMORY"
+  resource := Resource
+  inner := Inner outer
+  inner.own resource
+  simple.start inner
+  expect-equals 2 attempts
+  expect (simple.event: simple.current is Other)
+  expect-not inner.is-active
+  expect resource.is-closed
+  simple.stop
+
+/** The state that should handle the failure is already left. */
+test-stop-before-failure:
+  simple := Simple
+  is-done := false
+  simple.start
+      Scripted:: | state/State |
+        state.run::
+          failure := catch:
+            timer/any := state.after --no-background --us=0:: simple.stop; throw "BOOM"
+            // Calls it here, since the exception would end the program.
+            timers_.remove timer
+            timer.fire
+          expect-equals "BOOM" failure
+          is-done = true
+  with-timeout --ms=2_000: while not is-done: sleep --ms=1
+
+/** A state that is already on its way must not be closed. */
+test-same-state-twice:
+  simple := Simple
+  simple.start Other
+  resource := Resource
+  next := Other
+  next.own resource
+  simple.event:
+    simple.current.become next
+    expect-throw "STATE_REUSED": simple.current.become next
+  expect next.is-active
+  expect-not resource.is-closed
+  simple.stop
+  expect resource.is-closed
+
+test-failed-of-task-can-not-await:
+  failure := null
+  simple := Simple
+  outer := Awaiting:: failure = it
+  simple.start (Inner outer)
+  simple.event: outer.run:: throw "BOOM"
+  with-timeout --ms=2_000: while not failure: sleep --ms=1
+  expect-equals "ALREADY_CHANGING_STATE" failure
+  simple.stop
+
+class Awaiting extends State:
+  report_/Lambda
+  constructor .report_:
+  failed exception/any -> bool:
+    report_.call (catch: await: true)
+    return true

@@ -126,7 +126,11 @@ all its states are left before the state that contains it.
 - `enter`, `leave` and `failed` can't `await` anything, since they are part of a change.
 - The machine keeps working if the memory runs out for a while: it repeats its own steps. If `enter` runs out of memory,
   then everything that it has added is ended, and it is called again. The code of `after` is called again, too. The code
-  of `run` isn't.
+  of `run` and `leave` isn't.
+- The SDK ends the program if a task starts or ends without any memory. So `run` isn't safe then.
+- Without any memory, not even a call is sure to work. If `become` itself can't be called for that reason, then nobody
+  closes what the next state owns. If that matters, then call it again: if the state was already closed, then the second
+  call throws `STATE_REUSED`.
 
 ## Cost
 
@@ -134,11 +138,11 @@ Measured with [`bench/bench.toit`](bench/bench.toit) on a 64-bit host (`-O2`, be
 
 | | class | `monitor` | `Machine` |
 |---|---|---|---|
-| Memory for each object | 24 B | 64 B | 128 B |
-| ... that waits with `after` | - | - | 226 B |
-| ... that waits with `run` | - | - | 1,723 B |
-| A call that doesn't change the state | 23 ns | 0.23 µs | 0.19 µs |
-| A call that changes the state | 25 ns | 0.26 µs | 2.4 µs |
-| ... with a timer that is stopped, and started again | - | - | 7.4 µs |
+| Memory for each object | 24 B | 64 B | 136 B |
+| ... that waits with `after` | - | - | 234 B |
+| ... that waits with `run` | - | - | 1,730 B |
+| A call that doesn't change the state | 23 ns | 0.23 µs | 0.20 µs |
+| A call that changes the state | 25 ns | 0.26 µs | 2.8 µs |
+| ... with a timer that is stopped, and started again | - | - | 7.6 µs |
 
 Prefer `after` to `run` if a state only waits.
