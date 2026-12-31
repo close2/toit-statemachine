@@ -68,7 +68,8 @@ release-later:
     while not ballast or not is-full: catch: yield
     end := Time.monotonic-us + 3_000
     while Time.monotonic-us < end: sm-let-others-run_
-    if ballast: release
+    // The other task might have released it, and started again.
+    if is-full and ballast: release
 
 main args:
   set-random-seed (args.is-empty ? "full-heap" : args[0])

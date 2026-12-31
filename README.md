@@ -121,11 +121,14 @@ all its states are left before the state that contains it.
   start with `sm-`.
 - States are objects. Give a new one to `become` each time. Otherwise it throws `STATE_REUSED`.
 - If the code of `enter`, `run` or `after` throws, then the machine calls `failed exception` of the state. Override it,
-  typically in an outer state, or in the state that contains a region, to change to a state for failures, and return true. Otherwise an exception of `run` or
-  `after` ends the program, as in every task, and an exception of `enter` is thrown by the event that changed the state.
+  typically in an outer state, or in the state that contains a region, to change to a state for failures, and return
+  true. Otherwise an exception of `run` or `after` ends the program, as in every task, and an exception of `enter` is
+  thrown by the event that changed the state.
 - If the code of `run` throws while its state is being left, for example because the connection is gone, then the task
   just ends.
-- `enter`, `leave` and `failed` can't `await` anything, since they are part of a change.
+- `enter`, `leave` and `failed` can't `await` anything, since they are part of a change. The same is true for the rest of
+  an event after `become`: the state only changes at the end of the event. `stop` doesn't work there, either. They throw
+  `ALREADY_CHANGING_STATE`.
 - The machine keeps working if the memory runs out for a while: it repeats its own steps. If `enter` runs out of memory,
   then everything that it has added is ended, and it is called again. The code of `after` is called again, too. The code
   of `run` and `leave` isn't.
@@ -140,9 +143,9 @@ Measured with [`bench/bench.toit`](bench/bench.toit) on a 64-bit host (`-O2`, be
 
 | | class | `monitor` | `Machine` |
 |---|---|---|---|
-| Memory for each object | 24 B | 64 B | 136 B |
-| ... that waits with `after` | - | - | 234 B |
-| ... that waits with `run` | - | - | 1,730 B |
+| Memory for each object | 24 B | 64 B | 144 B |
+| ... that waits with `after` | - | - | 242 B |
+| ... that waits with `run` | - | - | 1,746 B |
 | A call that doesn't change the state | 23 ns | 0.23 µs | 0.20 µs |
 | A call that changes the state | 25 ns | 0.26 µs | 2.8 µs |
 | ... with a timer that is stopped, and started again | - | - | 7.6 µs |

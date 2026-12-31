@@ -85,8 +85,7 @@ abstract class Machine:
     what it owns (see $State.own) is closed.
   */
   start initial/State -> none:
-    sm-check-unused_ initial
-    sm-or-discard_ this initial: event:
+    sm-or-discard_ initial: event:
       if sm-state_: throw "ALREADY_STARTED"
       sm-become_ initial
 
@@ -94,6 +93,8 @@ abstract class Machine:
   Leaves all states.
 
   The machine can be started again.
+  Throws "ALREADY_CHANGING_STATE" if it's called in an event that has already called $State.become,
+    or in $State.enter, $State.leave or $State.failed.
   Waits for the current event, even if the task is canceled or has a timeout. So this method can
     be used for the cleanup of a task.
   */
@@ -176,6 +177,8 @@ abstract class Machine:
     while true:
       try:
         critical-do --no-respect-deadline: gate.notify
+        // Otherwise a task that calls one event after the other could keep the machine forever.
+        if gate.waiting_ > 0: sm-let-others-run_
         return
       finally: | is-exception exception |
         if is-exception and sm-is-memory-error_ exception.value:
@@ -333,6 +336,8 @@ abstract class Machine:
 
   The machine handles other events in the meantime.
   The $condition may call methods of the machine, but must not change the state.
+  Throws "ALREADY_CHANGING_STATE" if the event has already called $State.become, and in
+    $State.enter, $State.leave and $State.failed. The state would only change after the event.
   */
   await [condition] -> none:
     sm-await_ null null condition
@@ -366,17 +371,11 @@ abstract class Machine:
 
   sm-become_ next/State -> none:
     sm-check-next_ next
+    next.sm-claim_
     sm-next_ = next
 
-  /** Throws if the $next state is already on its way, and thus must not be closed. */
-  sm-check-unused_ next/State -> none:
-    // The pending state of another task doesn't matter. It is entered or dropped before $next is used.
-    if not identical sm-root_.sm-owner_ Task.current: return
-    if (sm-next_ and sm-next_.sm-includes_ next) or (sm-entering_ and sm-entering_.sm-includes_ next):
-      throw "STATE_REUSED"
-
   sm-check-next_ next/State -> none:
-    sm-check-unused_ next
+    if next.sm-claimed-for_ and not next.sm-machine_: throw "STATE_REUSED"
     if sm-next_ or sm-is-changing_: throw "ALREADY_CHANGING_STATE"
     if next.sm-machine_:
       // The machine can go back to an outer state, which leaves the inner states.
@@ -387,7 +386,7 @@ abstract class Machine:
         if outer.sm-machine_:
           if not identical outer.sm-machine_ this: throw "OUTER_STATE_OF_OTHER_MACHINE"
           break
-        if outer.sm-is-done_: throw "STATE_REUSED"
+        if outer.sm-claimed-for_ or outer.sm-is-done_: throw "STATE_REUSED"
 
   /** Forgets the next state. What it owns is closed, as it is never entered. Can be repeated. */
   sm-drop-next_ -> none:
@@ -502,6 +501,12 @@ An object is used for one stay in the state: every $become needs a new one.
 abstract class State:
   sm-machine_/Machine? := null
   sm-resources_/Resource_? := null
+  /**
+  The state, for which a machine has accepted this one: either itself, or one of its inner states.
+
+  Is null if no machine has accepted this state yet.
+  */
+  sm-claimed-for_/State? := null
 
   /**
   The state that contains this state, if any.
@@ -596,14 +601,15 @@ abstract class State:
       active/Machine := machine
       if identical active.sm-owner_ Task.current and not active.sm-next_
           and not active.sm-is-changing_ and not next.sm-machine_
+          and not next.sm-claimed-for_
           and not identical next.sm-resources_ DONE_ and not active.sm-entering_:
         // Only the outer state of this state is known to be active.
         next-outer := next.outer
         if not next-outer or identical next-outer outer:
+          next.sm-claimed-for_ = next
           active.sm-next_ = next
           return
-      active.sm-check-unused_ next
-    sm-or-discard_ machine next: event: sm-machine_.sm-become_ next
+    sm-or-discard_ next: event: sm-machine_.sm-become_ next
 
   /**
   Calls the $block as an event of the machine, if the machine is still in
@@ -698,8 +704,7 @@ abstract class State:
     the $initial state owns (see $own) is then closed, now or when it is left.
   */
   region initial/State -> Region:
-    if sm-machine_: sm-machine_.sm-check-unused_ initial
-    return sm-or-discard_ sm-machine_ initial: event:
+    return sm-or-discard_ initial: event:
       region/Region_? := null
       sm-add_:
         region = Region_ machine sm-resources_
@@ -747,21 +752,20 @@ abstract class State:
       current = next
 
   /** Closes what the state owns, if it is clear that the state is never entered. Can be repeated. */
-  sm-discard_ --pending/State?=null -> none:
-    // The pending state still needs its outer states.
-    if is-active or (pending and pending.sm-includes_ this): return
+  sm-discard_ --next/State=this -> none:
+    // Another state that will be entered might need the same outer states.
+    if is-active or (sm-claimed-for_ and not identical sm-claimed-for_ next): return
     try:
       if not sm-is-done_: critical-do --no-respect-deadline: sm-end_ null --no-is-entered
     finally:
       // An outer state that isn't active was created for this state.
       outer-state := outer
-      if outer-state: outer-state.sm-discard_ --pending=pending
+      if outer-state: outer-state.sm-discard_ --next=next
 
-  /** Whether the $state is this state, or one of its outer states. */
-  sm-includes_ state/State -> bool:
-    for current/State? := this; current; current = current.outer:
-      if identical current state: return true
-    return false
+  /** Marks this state, and all outer states that aren't active yet. Then no other machine can use them. */
+  sm-claim_ -> none:
+    for state/State? := this; state and not state.sm-machine_; state = state.outer:
+      state.sm-claimed-for_ = this
 
   /**
   Ends everything that belongs to this state.
@@ -818,12 +822,15 @@ monitor Gate_:
   // each other. The SDK doesn't wake the tasks of a monitor in any specific order.
   first_/Waiter_? := null
   last_/Waiter_? := null
+  /** The number of tasks in $acquire and $wait. */
+  waiting_/int := 0
 
   acquire machine/Machine task/Task -> none:
     waiter := Waiter_
     if last_: last_.next = waiter
     else: first_ = waiter
     last_ = waiter
+    waiting_++
     try:
       await:
         while first_.is-done: first_ = first_.next
@@ -831,6 +838,7 @@ monitor Gate_:
     finally:
       // Without memory, a call could fail. The task would then block all others forever.
       waiter.is-done = true
+      waiting_--
     // The state of the task's `run` is being left, and the change waits for the task.
     if identical machine.sm-lent-to_ task: throw "STATE_CHANGED"
     machine.sm-owner_ = task
@@ -839,10 +847,14 @@ monitor Gate_:
   notify -> none:
 
   wait machine/Machine task/Task deadline/int? [condition] -> bool:
-    if not deadline:
-      await: check_ machine task condition
-      return true
-    return try-await --deadline=deadline: check_ machine task condition
+    waiting_++
+    try:
+      if not deadline:
+        await: check_ machine task condition
+        return true
+      return try-await --deadline=deadline: check_ machine task condition
+    finally:
+      waiting_--
 
   check_ machine/Machine task/Task [condition] -> bool:
     if identical machine.sm-lent-to_ task: return true
@@ -983,6 +995,7 @@ class Region_ extends Machine implements Region:
   /** Enters the first state. Not at the end of the event, but immediately. */
   sm-become-now_ next/State -> none:
     sm-check-next_ next
+    next.sm-claim_
     sm-next_ = next
     was-finishing := root_.sm-is-finishing_
     root_.sm-is-finishing_ = true
@@ -1250,14 +1263,17 @@ Calls the $block. If it throws, then closes what the $state owns, unless the sta
 
 The block isn't called again, but closing is repeated if there isn't enough memory.
 */
-sm-or-discard_ machine/Machine? state/State [block] -> any:
+sm-or-discard_ state/State [block] -> any:
   if not Task_.current: sm-reserve-stack_ 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0  // Never true.
   failure/any := null
   end/int? := null
+  // Then the state belongs to whoever has claimed it.
+  is-claimed := state.sm-claimed-for_ != null
   while true:
     try:
       if not failure: return block.call
-      state.sm-discard_ --pending=(machine and (machine.sm-next_ or machine.sm-entering_))
+      if is-claimed: break
+      state.sm-discard_
       break
     finally: | is-exception exception |
       if is-exception:

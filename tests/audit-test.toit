@@ -37,6 +37,48 @@ class Scripted extends State:
   enter: on-enter.call this
   failed exception/any -> bool: return on-failed ? (on-failed.call this) : super exception
 
+/** An event that takes time, again and again, must not lock out the other tasks. */
+test-busy-task-lets-others-in:
+  [false, true].do: | is-waiting/bool |
+    simple := Simple
+    simple.start Other
+    is-done := false
+    is-ready := false
+    task --background::
+      while not is-done:
+        simple.event:
+          sleep --ms=1
+          is-ready = true
+    if is-waiting: simple.await: is-ready
+    else:
+      sleep --ms=5
+      simple.event: null
+    is-done = true
+    simple.stop
+
+/** A state belongs to the first machine that gets it. */
+test-state-for-two-machines:
+  // Also as an outer state.
+  [false, true].do: | is-outer/bool |
+    first := Simple
+    second := Simple
+    first.start Other
+    second.start Other
+    shared := Scripted:: null
+    next := : is-outer ? (Child shared) : shared
+    first.event:
+      first.current.become next.call
+      expect-throw "STATE_REUSED": second.event: second.current.become next.call
+      expect-throw "STATE_REUSED": second.event: second.current.region next.call
+    expect shared.is-active
+    expect-identical first shared.machine
+    first.stop
+    second.stop
+
+class Child extends State:
+  outer/State
+  constructor .outer:
+
 main:
   test-failed-start-closes-resources
   test-failed-region-closes-resources
@@ -55,6 +97,8 @@ main:
   test-timers-stay-in-order
   test-shared-outer-of-rejected-state
   test-failed-in-region
+  test-busy-task-lets-others-in
+  test-state-for-two-machines
   print "done"
 
 test-failed-start-closes-resources:
