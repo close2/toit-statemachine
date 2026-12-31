@@ -1,0 +1,184 @@
+// Copyright (C) 2026 Toit contributors.
+// Use of this source code is governed by an MIT-style license that can be
+// found in the package's LICENSE file.
+
+// Tests failures of `start`, `region`, `stop`, and `failed`, and calls that aren't allowed.
+
+import expect show *
+import statemachine show *
+
+import .utils
+
+class Simple extends Machine:
+  state -> State?: return event: current
+
+class Resource:
+  is-closed := false
+  close: is-closed = true
+
+class Owner extends State:
+  resource ::= Resource
+  constructor: own resource
+
+class Other extends State:
+
+class Outer extends State:
+
+class Inner extends State:
+  outer/State
+  constructor .outer:
+
+/** Calls lambdas, with itself as the argument. */
+class Scripted extends State:
+  outer/State?
+  on-enter/Lambda
+  on-failed/Lambda?
+  constructor .on-enter --.on-failed=null --.outer=null:
+  enter: on-enter.call this
+  failed exception/any -> bool: return on-failed ? (on-failed.call this) : false
+
+main:
+  test-failed-start-closes-resources
+  test-failed-region-closes-resources
+  test-failed-throws
+  test-reuse-in-event
+  test-stop-waits
+  test-stop-in-enter
+  test-no-await-in-change
+  test-pending-region
+  print "done"
+
+test-failed-start-closes-resources:
+  simple := Simple
+  simple.start Other
+  owner := Owner
+  expect-throw "ALREADY_STARTED": simple.start owner
+  expect owner.resource.is-closed
+
+  task:: simple.event: sleep --ms=50
+  yield
+  owner = Owner
+  expect-throw "DEADLINE_EXCEEDED": with-timeout --ms=5: simple.start owner
+  expect owner.resource.is-closed
+  simple.stop
+
+test-failed-region-closes-resources:
+  simple := Simple
+  state := Other
+  simple.start state
+  owner := Owner
+  region := state.region owner
+  state.become Other
+  expect owner.resource.is-closed
+  owner = Owner
+  expect-throw "STATE_CHANGED": state.region owner
+  expect owner.resource.is-closed
+  simple.stop
+
+test-failed-throws:
+  [
+    :: | state | throw "FIRST",
+    :: | state | state.region (Scripted:: throw "FIRST"),
+  ].do: | code/Lambda |
+    simple := Simple
+    count := 0
+    state := Scripted code --on-failed=:: | state |
+      count++
+      state.become Other
+      throw "SECOND"
+    failure := catch: simple.start state
+    expect-equals (count == 0 ? "FIRST" : "SECOND") failure
+    expect count <= 1
+    // The `become` of `failed` doesn't count.
+    expect-identical state simple.state
+    simple.stop
+
+test-reuse-in-event:
+  simple := Simple
+  outer := Outer
+  simple.start (Inner outer)
+  simple.event: simple.current.become Other
+  expect-not outer.is-active
+  expect-throw "STATE_REUSED": simple.event: simple.current.become (Inner outer)
+  second := Simple
+  outer = Outer
+  second.start (Inner outer)
+  expect-throw "OUTER_STATE_OF_OTHER_MACHINE": simple.event: simple.current.become (Inner outer)
+  expect simple.state is Other
+  // An active outer state is fine.
+  second.event: second.current.become (Inner outer)
+  expect outer.is-active
+  simple.stop
+  second.stop
+
+/** A canceled task can stop a machine that is busy. */
+test-stop-waits:
+  simple := Simple
+  owner := Owner
+  simple.start owner
+  task:: simple.event: sleep --ms=50
+  failure := null
+  is-done := false
+  runner := task::
+    try:
+      sleep --ms=10_000
+    finally:
+      failure = catch: simple.stop
+      is-done = true
+  yield
+  runner.cancel
+  critical-do: wait-until: is-done
+  expect-null failure
+  expect owner.resource.is-closed
+
+test-stop-in-enter:
+  simple := Simple
+  outer := Scripted:: simple.stop
+  inner := Inner outer
+  simple.start inner
+  expect-null simple.state
+  expect-not outer.is-active
+  expect-not inner.is-active
+  simple.start Other
+  simple.stop
+
+test-no-await-in-change:
+  simple := Simple
+  results := []
+  simple.start
+      Scripted:: | state |
+        results.add (catch: state.await: true)
+        state.region
+            Scripted:: | state | results.add (catch: state.await: true)
+        results.add (catch: simple.await: true)
+        state.run:: state.await: true; results.add null
+  wait-until: results.size == 4
+  expect-equals ["ALREADY_CHANGING_STATE", "ALREADY_CHANGING_STATE", "ALREADY_CHANGING_STATE", null] results
+  simple.await: true
+  simple.stop
+
+/** A failure in one region doesn't stop the changes of the others. */
+test-pending-region:
+  simple := Simple
+  state := Other
+  simple.start state
+  regions := List 3: state.region Other
+  expect-throw "ENTER":
+    simple.event:
+      regions[0].current.become Owner
+      regions[1].current.become (Scripted:: throw "ENTER")
+      regions[2].current.become Owner
+  simple.event:
+    expect regions[0].current is Owner
+    expect regions[1].current is Scripted
+    expect regions[2].current is Owner
+    regions.do: it.current.become Other
+  // The event fails: nothing changes, and everything is closed.
+  owners := List 3: Owner
+  expect-throw "EVENT":
+    simple.event:
+      3.repeat: regions[it].current.become owners[it]
+      throw "EVENT"
+  owners.do: expect it.resource.is-closed
+  simple.event: regions.do: expect it.current is Other
+  simple.stop

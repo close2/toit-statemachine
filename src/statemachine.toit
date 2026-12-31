@@ -53,6 +53,8 @@ abstract class Machine:
   sm-state_/State? := null
   sm-next_/State? := null
   sm-is-changing_/bool := false
+  // Whether the end of an event changes states. The code that runs then can't wait for others.
+  sm-is-finishing_/bool := false
   sm-lent-to_/Task? := null
   // The regions whose states change at the end of the event.
   sm-pending_/Region_? := null
@@ -74,21 +76,31 @@ abstract class Machine:
     if not identical sm-owner_ Task.current: throw "NOT_IN_EVENT"
     return sm-state_
 
-  /** Enters the $initial state. */
+  /**
+  Enters the $initial state.
+
+  If this method throws, then the state is either active, because its $State.enter failed, or
+    what it owns (see $State.own) is closed.
+  */
   start initial/State -> none:
-    event:
-      if sm-state_: throw "ALREADY_STARTED"
-      sm-become_ initial
+    try:
+      event:
+        if sm-state_: throw "ALREADY_STARTED"
+        sm-become_ initial
+    finally: | is-exception _ |
+      if is-exception: initial.sm-discard_
 
   /**
   Leaves all states.
 
   The machine can be started again.
+  Waits for the current event, even if the task is canceled or has a timeout. So this method can
+    be used for the cleanup of a task.
   */
   stop -> none:
-    event:
+    critical-do --no-respect-deadline: event:
       if sm-next_ or sm-is-changing_: throw "ALREADY_CHANGING_STATE"
-      critical-do --no-respect-deadline: sm-leave-all_
+      sm-leave-all_
 
   /**
   Calls the $block as an event.
@@ -116,6 +128,7 @@ abstract class Machine:
       if not identical sm-owner_ self:
         // The state was left while the block waited. The machine belongs to another task now.
       else if sm-next_ or sm-pending_:
+        sm-is-finishing_ = true
         try:
           // Timeouts and cancelations must not leave the machine in the middle of a change.
           // Both continue where they stopped.
@@ -123,6 +136,7 @@ abstract class Machine:
             if is-exception: sm-drop-changes_
             else: sm-finish-changes_
         finally:
+          sm-is-finishing_ = false
           sm-release_
       else:
         sm-release_
@@ -146,6 +160,8 @@ abstract class Machine:
   */
   sm-finish-changes_ -> none:
     entering/State? := null
+    handling/State? := null
+    changing/Region_? := null
     is-done := false
     try:
       while true:
@@ -153,15 +169,18 @@ abstract class Machine:
         if sm-failed-state_:
           exception := sm-exception_
           failed := sm-failed-state_ as State
-          if sm-is-memory-error_ exception.value and sm-attempts_++ < SM-MAX-ENTER-ATTEMPTS_:
+          if failed.sm-machine_ and sm-is-memory-error_ exception.value and sm-attempts_++ < SM-MAX-ENTER-ATTEMPTS_:
             // First, so that no task of the failed attempt starts.
             sm-retry_: sm-undo-enter_ failed
             sm-retry_: critical-do --no-respect-deadline: sleep --ms=10
             sm-failed-state_ = null
             sm-call-enter_ failed
             continue
-          is-handled := sm-handle-failure_ failed exception.value
+          // If `failed` also throws, then its exception replaces this one.
           sm-failed-state_ = null
+          handling = failed
+          is-handled := sm-handle-failure_ failed exception.value
+          handling = null
           sm-exception_ = null
           if not is-handled: rethrow exception.value exception.trace
         else if maybe-next:
@@ -189,16 +208,25 @@ abstract class Machine:
           region/Region_ := sm-pending_
           sm-pending_ = region.sm-pending-link_
           region.sm-is-pending_ = false
+          changing = region
           // The region has no next state, if the machine has left the state of the region.
-          if region.sm-next_: region.sm-finish-changes_
+          if region.sm-next_ or region.sm-failed-state_: region.sm-finish-changes_
+          changing = null
         else:
           break
       is-done = true
     finally: | _ exception |
       if not is-done:
+        // Without enough memory, the calls above might not even have started. The next attempt
+        // must find everything as it was.
+        if changing and (changing.sm-next_ or changing.sm-failed-state_): changing.sm-add-pending_
+        if handling and sm-is-memory-error_ exception.value: sm-failed-state_ = handling
         try:
           failed := entering
-          if failed:
+          if handling:
+            // If `failed` throws, then its `become` doesn't count.
+            if sm-next_: sm-drop-next_
+          else if failed:
             // If `enter` fails, then its `become` doesn't count.
             try:
               if sm-next_: sm-drop-next_
@@ -217,12 +245,13 @@ abstract class Machine:
     finally:
       if sm-pending_:
         region/Region_ := sm-pending_
-        sm-pending_ = region.sm-pending-link_
-        region.sm-is-pending_ = false
         try:
-          if region.sm-next_: region.sm-drop-next_
+          // Closing a resource can run any code.
+          while region.sm-next_: region.sm-drop-next_
+          sm-pending_ = region.sm-pending-link_
+          region.sm-is-pending_ = false
         finally:
-          sm-drop-changes_
+          if sm-pending_: sm-drop-changes_
 
   sm-gate-or-create_ -> Gate_:
     gate := sm-gate_
@@ -251,7 +280,7 @@ abstract class Machine:
 
   sm-await_ state/State? deadline/int? [condition] -> bool:
     return event:
-      if sm-next_ or sm-pending_ or sm-is-changing_: throw "ALREADY_CHANGING_STATE"
+      if sm-next_ or sm-pending_ or sm-is-changing_ or sm-is-finishing_: throw "ALREADY_CHANGING_STATE"
       self := Task.current
       gate := sm-gate-or-create_
       sm-owner_ = null
@@ -349,8 +378,8 @@ abstract class Machine:
   sm-enter-from_ state/State common/State? -> none:
     outer := state.outer
     if not identical outer common: sm-enter-from_ outer common
-    // An `enter` of an outer state changed the state, or failed.
-    if sm-next_ or sm-failed-state_: return
+    // An `enter` of an outer state changed the state, failed, or stopped the machine.
+    if sm-next_ or sm-failed-state_ or (outer and not outer.sm-machine_): return
     sm-state_ = state
     state.sm-machine_ = this
     sm-call-enter_ state
@@ -437,7 +466,7 @@ abstract class State:
   Called when the state is entered. Outer states are entered first.
 
   Isn't interrupted by timeouts or cancelation, as the machine is in this
-    state afterwards. All other events wait: use $run for work that takes time.
+    state afterwards. All other events wait: use $run for work that takes time, or to $await something.
   If this method throws, the machine still is in this state, and $failed is called.
 
   If there isn't enough memory, then everything that this method has added with $run, $after,
@@ -463,6 +492,7 @@ abstract class State:
     the exception isn't handled: that ends the program, or for $enter, it is thrown in
     the event that changed the state.
   By default asks the outer state.
+  If this method throws, then the state doesn't change, and its exception replaces the $exception.
 
   Is called again if it runs out of memory.
   */
@@ -490,8 +520,11 @@ abstract class State:
       if identical active.sm-owner_ Task.current and not active.sm-next_
           and not active.sm-is-changing_ and not next.sm-machine_
           and not identical next.sm-resources_ DONE_:
-        active.sm-next_ = next
-        return
+        // Only the outer state of this state is known to be active.
+        next-outer := next.outer
+        if not next-outer or identical next-outer outer:
+          active.sm-next_ = next
+          return
     is-accepted := false
     try:
       event:
@@ -551,7 +584,8 @@ abstract class State:
     comes too late (see $become and $event) is not an error: it just ends
     the task.
   If $background is true, then the task doesn't keep the program alive. By default, it is
-    a background task if the current task is one.
+    a background task if the current task is one. In $enter, that is the task that changed
+    the state. So it's better to give this argument if it matters.
   */
   run code/Lambda --background/bool?=null -> none:
     sm-add_:
@@ -566,10 +600,12 @@ abstract class State:
   Typically called in $enter. Doesn't need a task while it waits.
   If the $code throws, then $failed decides what happens. If it runs out of memory, then
     it is called again.
+  If $background is true, then the timer doesn't keep the program alive. See $run for the default.
   The result can be used to stop or to restart the timer.
   */
-  after --h/int=0 --m/int=0 --s/int=0 --ms/int=0 --us/int=0 code/Lambda -> Timeout:
-    timer := Timer_ this code
+  after --h/int=0 --m/int=0 --s/int=0 --ms/int=0 --us/int=0 --background/bool?=null code/Lambda -> Timeout:
+    if background == null: background = Task_.current.background
+    timer := Timer_ this code (background ? background-timers_ : timers_)
     timer.restart --h=h --m=m --s=s --ms=ms --us=us
     return timer
 
@@ -585,16 +621,20 @@ abstract class State:
     their $become changes the state of the region.
   All states of the region are left before this state is left.
 
-  Typically called in $enter. Enters the $initial state immediately.
+  Typically called in $enter. Enters the $initial state immediately. If this method throws, then
+    what that state owns (see $own) is closed, now or when it is left.
   */
   region initial/State -> Region:
-    return event:
-      region/Region_? := null
-      sm-add_:
-        region = Region_ machine sm-resources_
-        region.resource_
-      region.sm-become-now_ initial
-      region
+    try:
+      return event:
+        region/Region_? := null
+        sm-add_:
+          region = Region_ machine sm-resources_
+          region.resource_
+        region.sm-become-now_ initial
+        region
+    finally: | is-exception _ |
+      if is-exception: initial.sm-discard_
 
   /**
   Adds the resource that the $block returns, and returns it.
@@ -714,6 +754,7 @@ class Run_ extends Resource_:
     exception/any := null
     is-started := false
     is-handled := false
+    is-asked := false
     attempts := 0
     while true:
       try:
@@ -721,18 +762,25 @@ class Run_ extends Resource_:
           is-started = true
           // The state might be left before the task starts.
           if not is-stopped_: code.call
-        if exception and not is-handled:
+        if exception and not is-asked:
           if is-stopped_ and exception.value == "STATE_CHANGED":
             is-handled = true
           else if state.is-active and not is-stopped_:
             // Changing the state doesn't wait for this task.
-            state.event: is-handled = state.sm-machine_.sm-handle-failure_ state exception.value
+            critical-do --no-respect-deadline:
+              state.event: is-handled = state.sm-machine_.sm-handle-failure_ state exception.value
+          is-asked = true
         state.sm-unlink_ this
         critical-do --no-respect-deadline: if not done_.has-value: done_.set null
         break
       finally: | is-exception thrown |
         if is-exception:
-          if not exception: exception = thrown
+          if not exception:
+            exception = thrown
+          else if not is-asked and state.is-active and not is-stopped_ and not sm-is-memory-error_ thrown.value:
+            // The exception of `failed`.
+            exception = thrown
+            is-asked = true
           if attempts++ < SM-MAX-ATTEMPTS_:
             sm-let-others-run_
             continue
@@ -780,6 +828,9 @@ class Region_ extends Machine implements Region:
 
   sm-become_ next/State -> none:
     super next
+    sm-add-pending_
+
+  sm-add-pending_ -> none:
     if sm-is-pending_: return
     sm-is-pending_ = true
     sm-pending-link_ = root_.sm-pending_
@@ -789,7 +840,12 @@ class Region_ extends Machine implements Region:
   sm-become-now_ next/State -> none:
     sm-check-next_ next
     sm-next_ = next
-    critical-do --no-respect-deadline: sm-finish-changes_
+    was-finishing := root_.sm-is-finishing_
+    root_.sm-is-finishing_ = true
+    try:
+      critical-do --no-respect-deadline: sm-finish-changes_
+    finally:
+      root_.sm-is-finishing_ = was-finishing
 
   sm-stop_ -> none:
     try:
@@ -820,12 +876,13 @@ interface Timeout:
 class Timer_ extends Resource_ implements Timeout:
   sm-state_/State
   code_/Lambda
+  timers_/Timers_
   deadline_/int := 0
   /** The position in the heap, or -1. */
   index_/int := -1
   is-active/bool := false
 
-  constructor .sm-state_ .code_: super null
+  constructor .sm-state_ .code_ .timers_: super null
 
   restart --h/int=0 --m/int=0 --s/int=0 --ms/int=0 --us/int=0 -> none:
     us += ((h * 60 + m) * 60 + s) * 1_000_000 + ms * 1_000
@@ -873,10 +930,11 @@ class Timer_ extends Resource_ implements Timeout:
             if is-exception and not sm-is-memory-error_ exception.value:
               if sm-state_.sm-machine_.sm-handle-failure_ sm-state_ exception.value: return
 
-timers_/Timers_ ::= Timers_
+timers_/Timers_ ::= Timers_ --no-background
+background-timers_/Timers_ ::= Timers_ --background
 
 /**
-The timers of all machines.
+The timers of all machines that keep the program alive, or all others.
 
 A heap, with one task that only exists while there are timers. The heap needs
   no lock, as tasks only switch when they wait. The task is only woken if there is
@@ -884,12 +942,15 @@ A heap, with one task that only exists while there are timers. The heap needs
   wakes up at that time, and goes on waiting.
 */
 class Timers_:
+  is-background_/bool
   heap_/List := []
   task_/Task? := null
   signal_/Signal_ ::= Signal_
   is-changed_/bool := false
   /** The time at which the task wakes up. */
   wakeup_/int := 0
+
+  constructor --background/bool: is-background_ = background
 
   add timer/Timer_ -> none:
     index := heap_.size
@@ -915,7 +976,7 @@ class Timers_:
   /** Starts a task, if there is none that waits. */
   start_ -> none:
     if not task_ and not heap_.is-empty:
-      task_ = task --name="State timers":: timers_.run_
+      task_ = task --name="State timers" --background=is-background_:: run_
 
   wake_ -> none:
     if is-changed_: return
@@ -931,8 +992,9 @@ class Timers_:
   */
   run_ -> none:
     self := Task.current
-    sm-retry_:
-      while true:
+    while true:
+      // Every step has its own attempts.
+      sm-retry_:
         if task_ and not identical task_ self: return
         task_ = self
         is-changed_ = false

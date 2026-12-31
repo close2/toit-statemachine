@@ -71,7 +71,7 @@ Install it with `toit pkg install github.com/close2/toit-statemachine`.
 | | |
 |---|---|
 | `run:: ...` | A task. It is canceled when the state is left, and `leave` waits for its cleanup. With `--background` it doesn't keep the program alive. |
-| `after --ms=500:: ...` | A timer. It needs no task while it waits. Returns a `Timeout` with `cancel` and `restart`. |
+| `after --ms=500:: ...` | A timer. It needs no task while it waits. Returns a `Timeout` with `cancel` and `restart`. Can also have `--background`. |
 | `own resource` | Closes the resource after `leave`, or if the state is never entered. |
 | `release resource` | Gives up the ownership, to pass the resource to the next state: `become (Paused (release link))`. |
 | `region initial` | A second state machine inside of this state, see below. |
@@ -121,8 +121,9 @@ all its states are left before the state that contains it.
   start with `sm-`.
 - States are objects. Give a new one to `become` each time. Otherwise it throws `STATE_REUSED`.
 - If the code of `enter`, `run` or `after` throws, then the machine calls `failed exception` of the state. Override it,
-  typically in an outer state, to change to a state for failures, and return true. Otherwise the exception ends the
-  program, as in every task.
+  typically in an outer state, to change to a state for failures, and return true. Otherwise an exception of `run` or
+  `after` ends the program, as in every task, and an exception of `enter` is thrown by the event that changed the state.
+- `enter`, `leave` and `failed` can't `await` anything, since they are part of a change.
 - The machine keeps working if the memory runs out for a while: it repeats its own steps. If `enter` runs out of memory,
   then everything that it has added is ended, and it is called again. The code of `after` is called again, too. The code
   of `run` isn't.
@@ -133,9 +134,9 @@ Measured with [`bench/bench.toit`](bench/bench.toit) on a 64-bit host (`-O2`, be
 
 | | class | `monitor` | `Machine` |
 |---|---|---|---|
-| Memory for each object | 24 B | 64 B | 120 B |
-| ... that waits with `after` | - | - | 210 B |
-| ... that waits with `run` | - | - | 1,715 B |
+| Memory for each object | 24 B | 64 B | 128 B |
+| ... that waits with `after` | - | - | 226 B |
+| ... that waits with `run` | - | - | 1,723 B |
 | A call that doesn't change the state | 23 ns | 0.23 µs | 0.19 µs |
 | A call that changes the state | 25 ns | 0.26 µs | 2.4 µs |
 | ... with a timer that is stopped, and started again | - | - | 7.4 µs |
