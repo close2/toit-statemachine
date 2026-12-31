@@ -37,6 +37,29 @@ class Scripted extends State:
   enter: on-enter.call this
   failed exception/any -> bool: return on-failed ? (on-failed.call this) : super exception
 
+class BadResource:
+  close: throw "CLOSE_FAILED"
+
+class BadOwner extends State:
+  constructor: own BadResource
+
+/** If closing the next state throws, then the machine must still be available for other tasks. */
+test-failure-while-dropping:
+  simple := Simple
+  simple.start Other
+  expect-throw "CLOSE_FAILED":
+    simple.event:
+      simple.current.become BadOwner
+      throw "EVENT_FAILED"
+  is-done := false
+  task --background::
+    simple.event: null
+    is-done = true
+  sleep --ms=10
+  expect is-done
+  expect (simple.state is Other)
+  simple.stop
+
 /** An event that takes time, again and again, must not lock out the other tasks. */
 test-busy-task-lets-others-in:
   [false, true].do: | is-waiting/bool |
@@ -99,6 +122,7 @@ test-outer-state-forgets-inner-states:
   simple.stop
 
 main:
+  test-failure-while-dropping
   test-failed-start-closes-resources
   test-failed-region-closes-resources
   test-failed-throws

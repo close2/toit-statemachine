@@ -156,7 +156,8 @@ abstract class Machine:
                   sm-let-others-run_
                   continue
               failure = exception
-          break
+            // Otherwise the exception would continue, and the machine would never be released.
+            break
         sm-is-finishing_ = false
         sm-owner_ = null
         if sm-gate_: sm-notify_
@@ -239,6 +240,7 @@ abstract class Machine:
             is-handled := sm-handle-failure_ failed exception.value
             handling = null
             sm-exception_ = null
+            sm-mark_ = null
             if not is-handled: failure = exception
           else if sm-next_:
             next := sm-next_ as State
@@ -448,6 +450,8 @@ abstract class Machine:
     sm-mark_ = state.sm-resources_
     try:
       state.enter
+      // Must not keep the resource alive.
+      sm-mark_ = null
     finally: | is-exception exception |
       if is-exception:
         // Any call can fail if there isn't enough memory. So don't call anything here.

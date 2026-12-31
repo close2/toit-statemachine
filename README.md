@@ -132,8 +132,9 @@ all its states are left before the state that contains it.
 - The machine keeps working if the memory runs out for a while: it repeats its own steps. If `enter` runs out of memory,
   then everything that it has added is ended, and it is called again. The code of `after` is called again, too. The code
   of `run` and `leave` isn't.
-- The SDK ends the program if a task starts or ends without any memory. So `run` isn't safe then. All timers share one
-  task, which ends with the last timer. If that matters, then keep a long timer running, for example with
+- The SDK ends the program if a task starts or ends without any memory. So `run` isn't safe then. All timers with
+  `--background` share one task, and all others share another one. These tasks end with their last timer. If that
+  matters, then use `--background` for all timers, and keep a long one running, for example with
   `after --h=1000 --background:: null` in a machine that is never stopped.
 - Without any memory, not even a call is sure to work. If `become` itself can't be called for that reason, then nobody
   closes what the next state owns. If that matters, then call it again: if the state was already closed, then the second
