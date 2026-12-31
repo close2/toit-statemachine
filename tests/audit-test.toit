@@ -43,6 +43,29 @@ class BadResource:
 class BadOwner extends State:
   constructor: own BadResource
 
+/** Uses the state that contains its region. */
+class Late extends State:
+  host/State
+  timer/Timeout? := null
+  results ::= []
+  constructor .host:
+  leave:
+    results.add (catch: host.after --ms=1:: throw "LATE_TIMER")
+    results.add (catch: host.run:: throw "LATE_TASK")
+    results.add (catch: timer.restart --ms=1)
+
+test-late-additions-of-a-region:
+  simple := Simple
+  host := Other
+  late := Late host
+  simple.start host
+  simple.event:
+    host.region late
+    late.timer = host.after --h=1:: null
+  with-timeout --ms=1_000: simple.stop
+  3.repeat: expect-equals "STATE_CHANGED" late.results[it]
+  sleep --ms=5
+
 /** If closing the next state throws, then the machine must still be available for other tasks. */
 test-failure-while-dropping:
   simple := Simple
@@ -122,6 +145,7 @@ test-outer-state-forgets-inner-states:
   simple.stop
 
 main:
+  test-late-additions-of-a-region
   test-failure-while-dropping
   test-failed-start-closes-resources
   test-failed-region-closes-resources

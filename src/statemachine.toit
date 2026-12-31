@@ -514,6 +514,8 @@ abstract class State:
   Is null if no machine has accepted this state yet.
   */
   sm-claimed-for_/State? := null
+  /** Whether $sm-end_ has started. */
+  sm-is-ending_/bool := false
 
   /**
   The state that contains this state, if any.
@@ -732,7 +734,8 @@ abstract class State:
   */
   sm-add_ [block] -> Resource_:
     return event:
-      if sm-is-done_: throw "STATE_CHANGED"
+      // The states of a region are left first. Their `leave` can't add anything here.
+      if sm-is-done_ or sm-is-ending_: throw "STATE_CHANGED"
       sm-resources_ = block.call
       sm-resources_
 
@@ -790,6 +793,7 @@ abstract class State:
   */
   sm-end_ root/Machine? --is-entered/bool -> none:
     if not Task_.current: sm-reserve-stack_ 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0  // Never true.
+    sm-is-ending_ = true
     stopping/Resource_? := is-entered ? sm-resources_ : null
     closing/Resource_? := null
     next/Resource_? := null
@@ -1068,7 +1072,7 @@ class Timer_ extends Resource_ implements Timeout:
       if is-active:
         timers_.remove this
       else:
-        if state.sm-is-done_: throw "STATE_CHANGED"
+        if state.sm-is-done_ or state.sm-is-ending_: throw "STATE_CHANGED"
         sm-next_ = state.sm-resources_
         state.sm-resources_ = this
         is-active = true

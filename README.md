@@ -147,9 +147,9 @@ Measured with [`bench/bench.toit`](bench/bench.toit) on a 64-bit host (`-O2`, be
 
 | | class | `monitor` | `Machine` |
 |---|---|---|---|
-| Memory for each object | 24 B | 64 B | 144 B |
-| ... that waits with `after` | - | - | 242 B |
-| ... that waits with `run` | - | - | 1,746 B |
+| Memory for each object | 24 B | 64 B | 152 B |
+| ... that waits with `after` | - | - | 250 B |
+| ... that waits with `run` | - | - | 1,754 B |
 | A call that doesn't change the state | 23 ns | 0.23 µs | 0.20 µs |
 | A call that changes the state | 25 ns | 0.26 µs | 2.8 µs |
 | ... with a timer that is stopped, and started again | - | - | 7.6 µs |
